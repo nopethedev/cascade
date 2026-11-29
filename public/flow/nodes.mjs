@@ -377,10 +377,18 @@ export const NODE_LIBRARY = [
     field('operation', 'Operation', 'select', { options: ['add', 'subtract', 'multiply', 'divide', 'modulo', 'power', 'round', 'min', 'max', 'abs'], default: 'add' }),
     field('a', 'A', 'number', { default: 0 }), field('b', 'B', 'number', { default: 0 }),
   ]),
-  dataNode('compare', 'Compare', 'Data', 'data.compare', [pin('value', 'Result', 'boolean')], [
-    field('operator', 'Operator', 'select', { options: ['==', '!=', '>', '>=', '<', '<=', 'includes', 'startsWith', 'endsWith'], default: '==' }),
-    field('a', 'A', 'json'), field('b', 'B', 'json'),
-  ]),
+  /* A and B are sockets: attach a text/number/data block, or type in the
+     inline value block the socket creates. The matching fields carry the
+     saved config for graphs created before the pins existed. */
+  node('compare', 'Compare', 'Data', 'data.compare', {
+    special: 'data', icon: 'CP', description: 'Compare two values with an operator.',
+    inputs: [pin('a', 'A', 'any'), pin('b', 'B', 'any')],
+    outputs: [pin('value', 'Result', 'boolean')],
+    fields: [
+      field('operator', 'Operator', 'select', { options: ['==', '!=', '>', '>=', '<', '<=', 'includes', 'startsWith', 'endsWith'], default: '==' }),
+      field('a', 'A', 'json'), field('b', 'B', 'json'),
+    ],
+  }),
   dataNode('random', 'Random', 'Data', 'data.random', [pin('value', 'Result', 'number')], [
     field('min', 'Minimum', 'number', { default: 1 }), field('max', 'Maximum', 'number', { default: 100 }), field('integer', 'Integer', 'checkbox', { default: true }),
   ]),

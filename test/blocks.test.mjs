@@ -244,3 +244,64 @@ test('walkBlocks visits nested slots and sockets once per placement', () => {
   assert.equal(isReporter(flowDef('text')), true);
   assert.equal(flowDef('text').type, 'text');
 });
+
+import { blockDefinition } from '../public/blocks/editor.js';
+
+const argsOf = (json) => Object.keys(json).filter((key) => key.startsWith('args')).flatMap((key) => json[key]);
+
+test('logic blocks expose value sockets instead of typed-only fields', () => {
+  const branch = blockDefinition(flowDef('branch'), 'flow');
+  const branchArgs = argsOf(branch);
+  const condition = branchArgs.find((arg) => arg.name === 'V_condition');
+  assert.equal(condition?.type, 'input_value');
+  assert.equal(condition.shadow.type, 'cascade_boolean');
+  assert.equal(condition.shadow.fields.BOOL, true);
+  assert.equal(branchArgs.some((arg) => arg.name === 'F_condition'), false);
+
+  const compare = blockDefinition(flowDef('compare'), 'flow');
+  const compareArgs = argsOf(compare);
+  assert.deepEqual(
+    compareArgs.filter((arg) => arg.type === 'input_value').map((arg) => arg.name).sort(),
+    ['V_a', 'V_b'],
+  );
+  assert.equal(compareArgs.some((arg) => arg.name === 'F_a' || arg.name === 'F_b'), false);
+  assert.ok(compareArgs.some((arg) => arg.name === 'F_operator'));
+  assert.equal(compareArgs.find((arg) => arg.name === 'V_a').shadow.type, 'cascade_literal');
+
+  const gameCompare = blockDefinition(gameDef('data.compare'), 'game');
+  assert.deepEqual(
+    argsOf(gameCompare).filter((arg) => arg.type === 'input_value').map((arg) => arg.name).sort(),
+    ['V_a', 'V_b'],
+  );
+});
+
+test('a compare value plugs into a branch condition and survives the round trip', () => {
+  const script = {
+    id: 's1', type: 'flow',
+    graph: {
+      nodes: [
+        { id: 'entry', type: 'event-ready', x: 0, y: 0, config: {} },
+        { id: 'if', type: 'branch', x: 240, y: 0, config: { condition: false } },
+        { id: 'cmp', type: 'compare', x: 480, y: 40, config: { operator: '==', a: 'x', b: 'y' } },
+        { id: 'act', type: 'log', x: 240, y: 180, config: {} },
+      ],
+      edges: [
+        { id: 'e1', from: { node: 'entry', pin: 'next' }, to: { node: 'if', pin: 'exec' }, kind: 'exec' },
+        { id: 'e2', from: { node: 'cmp', pin: 'value' }, to: { node: 'if', pin: 'condition' }, kind: 'data' },
+        { id: 'e3', from: { node: 'if', pin: 'true' }, to: { node: 'act', pin: 'exec' }, kind: 'exec' },
+      ],
+    },
+  };
+  const { stacks } = blocksFromGraph(script, { getDef: flowDef, profile: 'flow' });
+  const blocks = [];
+  walkBlocks(stacks, (block) => blocks.push(block));
+  const branchBlock = blocks.find((block) => block.type === 'branch');
+  assert.equal(branchBlock.inputs.condition.kind, 'block');
+  assert.equal(branchBlock.inputs.condition.block.type, 'compare');
+  assert.equal(branchBlock.inputs.condition.block.inputs.a.value, 'x');
+
+  const rebuilt = graphFromBlocks(stacks, script, { getDef: flowDef, profile: 'flow' });
+  const edge = rebuilt.edges.find((item) => item.to.node === 'if' && item.to.pin === 'condition');
+  assert.equal(edge?.from.node, 'cmp');
+  assert.equal(rebuilt.nodes.find((node) => node.id === 'cmp').config.operator, '==');
+});

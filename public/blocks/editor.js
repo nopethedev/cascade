@@ -21,10 +21,115 @@ const SLOT = 'S_';
 const REF_TYPE = 'cascade_ref';
 const JUMP_TYPE = 'cascade_jump';
 const LITERAL_TYPE = 'cascade_literal';
+const BOOLEAN_TYPE = 'cascade_boolean';
 const UNKNOWN_TYPE = 'cascade_unknown';
 const MAX_ROW_ARGS = 8;
 
 const encodeType = (type) => `cascade_${String(type).replace(/[^A-Za-z0-9]/g, (ch) => `_${ch.charCodeAt(0).toString(16)}`)}`;
+
+const colourOf = (item) => (HEX.test(String(item?.color || '')) ? String(item.color) : FALLBACK_COLOUR);
+const textValue = (raw) => (raw === null || raw === undefined ? '' : typeof raw === 'object' ? JSON.stringify(raw) : String(raw));
+
+function fieldValue(field, raw) {
+  if (field.type === 'number') return Number.isFinite(Number(raw)) ? Number(raw) : 0;
+  if (field.type === 'checkbox') return raw === true || raw === 'true' || raw === 'TRUE';
+  if (field.type === 'color' || field.type === 'colour') return HEX.test(String(raw)) ? String(raw) : FALLBACK_COLOUR;
+  return textValue(raw);
+}
+
+function fieldArg(field) {
+  const name = FIELD + field.key;
+  if (field.type === 'number') {
+    const arg = { type: 'field_number', name, value: fieldValue(field, field.default) };
+    if (Number.isFinite(Number(field.min))) arg.min = Number(field.min);
+    if (Number.isFinite(Number(field.max))) arg.max = Number(field.max);
+    return arg;
+  }
+  if (field.type === 'checkbox') return { type: 'field_checkbox', name, checked: fieldValue(field, field.default) };
+  if (field.type === 'color' || field.type === 'colour') return { type: 'field_colour', name, colour: fieldValue(field, field.default) };
+  if (field.type === 'select') {
+    const options = [];
+    const seen = new Set();
+    for (const option of asArray(field.options)) {
+      const value = option && typeof option === 'object' ? option.value : option;
+      const label = option && typeof option === 'object' ? (option.label ?? option.value) : option;
+      const key = String(value);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      options.push([String(label), key]);
+    }
+    if (options.length) return { type: 'field_dropdown', name, options };
+  }
+  return { type: 'field_input', name, text: textValue(field.default), spellcheck: false };
+}
+
+/**
+ * Builds the Blockly JSON definition for one registry node. Pins are value
+ * sockets with an inline shadow value, so a value can be typed in place or
+ * replaced by a reporter block. Pure (no Blockly), which keeps it testable.
+ */
+export function blockDefinition(item, profile = 'flow') {
+  const title = String(item.title || item.type);
+  const rows = [{ text: [title], args: [] }];
+  let row = rows[0];
+  const word = (text) => row.text.push(String(text));
+  const push = (arg) => {
+    if (row.text.length && row.args.length >= MAX_ROW_ARGS) {
+      row = { text: [], args: [] };
+      rows.push(row);
+    }
+    row.args.push(arg);
+    row.text.push(`%${row.args.length}`);
+  };
+
+  const pins = dataPins(item, 'inputs');
+  /* A pin and a field can share a key (Branch's condition, Compare's a/b,
+     Delay's ms). The pin wins: it renders as a socket with an inline value
+     block, so a value can be typed in place or attached from the palette. */
+  const pinFields = new Map(pins.map((pin) => [pin.id, pin]));
+  const fields = asArray(item.fields).filter((field) => !field.hidden && !pinFields.has(field.key));
+  for (const field of fields) {
+    if (field.label && field.label !== field.key) { word(' '); word(field.label); word(':'); word(' '); }
+    push(fieldArg(field));
+  }
+
+  for (const pin of pins) {
+    word(' '); word(pin.label || pin.id); word(' ');
+    const field = asArray(item.fields).find((entry) => entry.key === pin.id && !entry.hidden);
+    const fallback = field?.default !== undefined ? fieldValue(field, field.default) : (pin.default ?? '');
+    const shadow = pin.type === 'boolean'
+      ? { type: BOOLEAN_TYPE, fields: { BOOL: fallback === true || fallback === 'true' } }
+      : { type: LITERAL_TYPE, fields: { VALUE: textValue(fallback) } };
+    push({ type: 'input_value', name: VALUE + pin.id, shadow });
+  }
+
+  const layout = controlLayout(item, profile);
+  const slots = layout ? layout.slots : (isHat(item, profile) ? [{ id: 'next', label: '' }] : []);
+  /* Statement inputs start a new message row so Blockly indents the body
+     from the block's left arm instead of from the end of the title. */
+  for (const slot of slots) {
+    row = { text: [], args: [] };
+    rows.push(row);
+    if (slot.label && slot.label !== 'next') { word(slot.label); word(' '); }
+    push({ type: 'input_statement', name: SLOT + slot.id });
+  }
+
+  const json = { colour: colourOf(item), tooltip: String(item.description || title), inputsInline: true };
+  rows.forEach((entry, index) => {
+    json[`message${index}`] = entry.text.join('').replace(/\s+/g, ' ').trim() || ' ';
+    if (entry.args.length) json[`args${index}`] = entry.args;
+  });
+  if (isHat(item, profile)) {
+    json.nextStatement = null;
+    json.hat = 'cap';
+  } else if (isReporter(item)) {
+    json.output = null;
+  } else {
+    json.previousStatement = null;
+    json.nextStatement = null;
+  }
+  return json;
+}
 
 export function createBlockEditor(options) {
   const {
@@ -73,9 +178,6 @@ export function createBlockEditor(options) {
   /* Block definitions generated from the node registry                     */
   /* ---------------------------------------------------------------------- */
 
-  const colourOf = (item) => (HEX.test(String(item?.color || '')) ? String(item.color) : FALLBACK_COLOUR);
-  const textValue = (raw) => (raw === null || raw === undefined ? '' : typeof raw === 'object' ? JSON.stringify(raw) : String(raw));
-
   function readTextField(field, raw) {
     /* Some registry fields default to JSON objects; keep them objects so a
        round trip through a text field does not stringify node config. */
@@ -92,93 +194,7 @@ export function createBlockEditor(options) {
     return raw;
   }
 
-  function fieldValue(field, raw) {
-    if (field.type === 'number') return Number.isFinite(Number(raw)) ? Number(raw) : 0;
-    if (field.type === 'checkbox') return raw === true || raw === 'true' || raw === 'TRUE';
-    if (field.type === 'color' || field.type === 'colour') return HEX.test(String(raw)) ? String(raw) : FALLBACK_COLOUR;
-    return textValue(raw);
-  }
-
-  function fieldArg(field) {
-    const name = FIELD + field.key;
-    if (field.type === 'number') {
-      const arg = { type: 'field_number', name, value: fieldValue(field, field.default) };
-      if (Number.isFinite(Number(field.min))) arg.min = Number(field.min);
-      if (Number.isFinite(Number(field.max))) arg.max = Number(field.max);
-      return arg;
-    }
-    if (field.type === 'checkbox') return { type: 'field_checkbox', name, checked: fieldValue(field, field.default) };
-    if (field.type === 'color' || field.type === 'colour') return { type: 'field_colour', name, colour: fieldValue(field, field.default) };
-    if (field.type === 'select') {
-      const options = [];
-      const seen = new Set();
-      for (const option of asArray(field.options)) {
-        const value = option && typeof option === 'object' ? option.value : option;
-        const label = option && typeof option === 'object' ? (option.label ?? option.value) : option;
-        const key = String(value);
-        if (seen.has(key)) continue;
-        seen.add(key);
-        options.push([String(label), key]);
-      }
-      if (options.length) return { type: 'field_dropdown', name, options };
-    }
-    return { type: 'field_input', name, text: textValue(field.default), spellcheck: false };
-  }
-
-  function definitionFor(item) {
-    const title = String(item.title || item.type);
-    const rows = [{ text: [title], args: [] }];
-    let row = rows[0];
-    const word = (text) => row.text.push(String(text));
-    const push = (arg) => {
-      if (row.text.length && row.args.length >= MAX_ROW_ARGS) {
-        row = { text: [], args: [] };
-        rows.push(row);
-      }
-      row.args.push(arg);
-      row.text.push(`%${row.args.length}`);
-    };
-
-    const fields = asArray(item.fields).filter((field) => !field.hidden);
-    for (const field of fields) {
-      if (field.label && field.label !== field.key) { word(' '); word(field.label); word(':'); word(' '); }
-      push(fieldArg(field));
-    }
-
-    const pinFields = new Set(fields.map((field) => field.key));
-    for (const pin of dataPins(item, 'inputs')) {
-      if (pinFields.has(pin.id)) continue;
-      word(' '); word(pin.label || pin.id); word(' ');
-      push({ type: 'input_value', name: VALUE + pin.id });
-    }
-
-    const layout = controlLayout(item, profile);
-    const slots = layout ? layout.slots : (isHat(item, profile) ? [{ id: 'next', label: '' }] : []);
-    /* Statement inputs start a new message row so Blockly indents the body
-       from the block's left arm instead of from the end of the title. */
-    for (const slot of slots) {
-      row = { text: [], args: [] };
-      rows.push(row);
-      if (slot.label && slot.label !== 'next') { word(slot.label); word(' '); }
-      push({ type: 'input_statement', name: SLOT + slot.id });
-    }
-
-    const json = { colour: colourOf(item), tooltip: String(item.description || title), inputsInline: true };
-    rows.forEach((entry, index) => {
-      json[`message${index}`] = entry.text.join('').replace(/\s+/g, ' ').trim() || ' ';
-      if (entry.args.length) json[`args${index}`] = entry.args;
-    });
-    if (isHat(item, profile)) {
-      json.nextStatement = null;
-      json.hat = 'cap';
-    } else if (isReporter(item)) {
-      json.output = null;
-    } else {
-      json.previousStatement = null;
-      json.nextStatement = null;
-    }
-    return json;
-  }
+  const definitionFor = (item) => blockDefinition(item, profile);
 
   function applyDefaults(block, item) {
     for (const field of asArray(item.fields)) {
@@ -215,6 +231,11 @@ export function createBlockEditor(options) {
         output: null, colour: '#8d99a6', tooltip: 'Value', inputsInline: true,
       },
       {
+        type: BOOLEAN_TYPE, message0: '%1',
+        args0: [{ type: 'field_checkbox', name: 'BOOL', checked: true }],
+        output: null, colour: '#8d99a6', tooltip: 'True or false', inputsInline: true,
+      },
+      {
         type: REF_TYPE, message0: '%1',
         args0: [{ type: 'field_label_serializable', name: 'LABEL', text: 'value' }],
         output: null, colour: '#7f8c99', tooltip: 'A value produced by a block in the exec chain.',
@@ -231,7 +252,7 @@ export function createBlockEditor(options) {
         output: null, colour: '#c05b5b', tooltip: 'This node type is not registered.',
       },
     ]);
-    for (const type of [LITERAL_TYPE, REF_TYPE, JUMP_TYPE, UNKNOWN_TYPE]) markExtraState(type);
+    for (const type of [LITERAL_TYPE, BOOLEAN_TYPE, REF_TYPE, JUMP_TYPE, UNKNOWN_TYPE]) markExtraState(type);
   }
 
   function registerDefinition(item) {
@@ -328,9 +349,10 @@ export function createBlockEditor(options) {
         const child = modelState(socket.block);
         if (child) state.inputs[VALUE + pin] = { block: child };
       } else if (socket.kind === 'literal') {
-        state.inputs[VALUE + pin] = {
-          shadow: { type: LITERAL_TYPE, fields: { VALUE: String(socket.value ?? '') } },
-        };
+        const pinDef = asArray(def(model.type)?.inputs).find((entry) => entry.id === pin);
+        state.inputs[VALUE + pin] = pinDef?.type === 'boolean'
+          ? { shadow: { type: BOOLEAN_TYPE, fields: { BOOL: socket.value === true || socket.value === 'true' } } }
+          : { shadow: { type: LITERAL_TYPE, fields: { VALUE: textValue(socket.value) } } };
       }
     }
     for (const [slot, children] of Object.entries(model.slots || {})) {
@@ -355,9 +377,17 @@ export function createBlockEditor(options) {
   /* ---------------------------------------------------------------------- */
 
   function literalValue(block, pin) {
+    if (block.type === BOOLEAN_TYPE) return block.getFieldValue('BOOL') === true;
     const raw = block.getField('VALUE')?.getValue();
     if (pin?.type === 'number') return Number(raw) || 0;
     if (pin?.type === 'boolean') return raw === 'true' || raw === 'TRUE' || raw === true;
+    if (pin?.type === 'json' && typeof raw === 'string' && /^[\s]*[[{]/.test(raw)) {
+      try {
+        return JSON.parse(raw);
+      } catch {
+        return raw;
+      }
+    }
     return raw;
   }
 
@@ -395,7 +425,7 @@ export function createBlockEditor(options) {
         const pin = name.slice(VALUE.length);
         const target = input.connection?.targetBlock();
         if (!target) continue;
-        if (target.type === LITERAL_TYPE) {
+        if (target.type === LITERAL_TYPE || target.type === BOOLEAN_TYPE) {
           inputs[pin] = { kind: 'literal', value: literalValue(target, pins.get(pin)) };
         } else {
           const child = modelFrom(target);

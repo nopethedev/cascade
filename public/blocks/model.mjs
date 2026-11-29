@@ -274,9 +274,10 @@ export function blocksFromGraph(script, { getDef, profile = 'flow' } = {}) {
     const block = createBlock(nodeType, profile, node.id);
     block.fields = { ...fieldDefaults(nodeType), ...pickConfig(node.config, nodeType) };
     for (const pin of dataPins(nodeType, 'inputs')) {
-      /* A field with the same key is rendered inline; keep it in one place. */
+      /* Literals are kept too: Blockly renders them as inline value blocks in
+         the socket, so a typed value and an attached block share one place. */
       const socket = valueSocket(node, pin.id, 0);
-      if (socket?.kind === 'block') block.inputs[pin.id] = socket;
+      if (socket?.kind === 'block' || socket?.kind === 'literal') block.inputs[pin.id] = socket;
     }
     return block;
   }
@@ -445,7 +446,10 @@ export function graphFromBlocks(stacks, script, { getDef, profile = 'flow', remo
       if (socket?.kind === 'literal') config[pin.id] = socket.value;
       else if (socket?.kind === 'block') delete config[pin.id];
       else if (block.shape !== 'reporter') {
-        /* Empty socket: fall back to the definition default instead of a stale literal. */
+        /* Empty socket: keep a value edited in the inspector, otherwise fall
+           back to the definition default instead of a stale literal. */
+        const ownField = block.fields && Object.prototype.hasOwnProperty.call(block.fields, pin.id);
+        if (ownField) continue;
         const field = asArray(nodeDef.fields).find((item) => item.key === pin.id);
         if (field?.default !== undefined) config[pin.id] = field.default;
         else delete config[pin.id];
