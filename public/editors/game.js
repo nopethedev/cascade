@@ -99,10 +99,6 @@ function ensureGameBlockEditor() {
       script.graph = graphFromBlocks(stacks, script, { getDef: gameNodeDef, profile: 'game', removed });
       changed({ rebuild: false, inspector: false, history: false });
     },
-    onStatus: (text) => {
-      const el = $('g-block-status');
-      if (el) el.textContent = text;
-    },
     onUndo: () => undo(),
     onRedo: () => redo(),
   });
@@ -121,6 +117,8 @@ function setGraphMode(mode) {
   const host = $('g-block-host');
   if (host) host.hidden = mode !== 'blocks';
   $('g-graph-wrap')?.classList.toggle('blocks-mode', mode === 'blocks');
+  $('g-graph-tools')?.classList.toggle('blocks-mode', mode === 'blocks');
+  $('g-bottom')?.classList.toggle('blocks-mode', mode === 'blocks');
   if (mode === 'blocks') {
     ensureGameBlockEditor()?.load(script, { force: true });
     host?.querySelector('.blk-canvas')?.focus?.();

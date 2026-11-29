@@ -2,9 +2,9 @@
  *
  * Deliberately not Blockly: the workspace renders the project's own block
  * registry, keeps the graph as the source of truth and shares its converter
- * (./model.mjs) with the server tests. Blocks are DOM elements; dragging uses
- * pointer events with a floating ghost and drop targets, so it also works with
- * touch and pen input.
+ * (./model.mjs) with the server tests. Blocks are DOM elements with drawn SVG
+ * puzzle paths; dragging uses pointer events with drop targets, so it also
+ * works with touch and pen input.
  */
 import {
   blocksFromGraph, graphFromBlocks, paletteGroups, controlLayout, dataPins,
@@ -15,9 +15,105 @@ const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&
 const asArray = (value) => (Array.isArray(value) ? value : []);
 const SYNTHETIC = /^(ref_|jump_|unknown_|deep_|blk_)/;
 
+/* Blockly's classic theme is built from evenly saturated hues. */
+const CATEGORY_HUES = {
+  Events: 330, Commands: 290, Messages: 210, Components: 160, Guild: 20,
+  Members: 330, Threads: 160, Voice: 230, Automod: 0, Runtime: 260,
+  Integrations: 45, Music: 195, Database: 120, Data: 120, AI: 290,
+  Logic: 210, Scripts: 45, Testing: 20,
+  Lifecycle: 330, Physics: 230, UI: 160, Input: 210, Animation: 290,
+  Transform: 260, Object: 20, Audio: 195, Camera: 45, Movement: 120,
+  '3D Physics': 230, '3D Transform': 260, '3D Math': 230, '3D Camera': 45,
+  '3D Object': 20, '3D Animation': 290, '3D Audio': 195, '3D Effects': 160,
+  '3D Game': 120,
+};
+
+function hsvToHex(hue, saturation = 0.45, value = 0.65 * 255) {
+  const sextant = Math.floor(hue / 60);
+  const remainder = hue / 60 - sextant;
+  const val1 = value * (1 - saturation);
+  const val2 = value * (1 - saturation * remainder);
+  const val3 = value * (1 - saturation * (1 - remainder));
+  let red = value; let green = value; let blue = value;
+  switch (sextant) {
+    case 1: red = val2; green = value; blue = val1; break;
+    case 2: red = val1; green = value; blue = val3; break;
+    case 3: red = val1; green = val2; blue = value; break;
+    case 4: red = val3; green = val1; blue = value; break;
+    case 5: red = value; green = val1; blue = val2; break;
+    default: red = value; green = val3; blue = val1;
+  }
+  return `#${[red, green, blue].map((part) => Math.floor(part).toString(16).padStart(2, '0')).join('')}`;
+}
+
+function blend(hex, towards, factor) {
+  const from = hex.replace('#', '').match(/../g).map((part) => parseInt(part, 16));
+  const to = towards.replace('#', '').match(/../g).map((part) => parseInt(part, 16));
+  return `#${from.map((part, index) => Math.round(part + (to[index] - part) * factor).toString(16).padStart(2, '0')).join('')}`;
+}
+
+function themeFor(def) {
+  const hue = CATEGORY_HUES[defCategory(def)] ?? 230;
+  const primary = hsvToHex(hue);
+  return { primary, dark: blend(primary, '#000000', 0.35) };
+}
+
+/* Blockly geometry: 8px corners, 15 × 4px puzzle notch, 8px from the left. */
+const R = 8;
+const NW = 15;
+const NH = 4;
+const NX = 8;
+
+function statementPath(w, h, { notch = true, tab = true, squareBottom = false } = {}) {
+  const bodyH = h - (tab ? NH : 0);
+  const br = squareBottom ? 0 : R;
+  let d = `M ${R} 0`;
+  if (notch) d += ` H ${NX} V ${NH} H ${NX + NW} V 0`;
+  d += ` H ${Math.max(R, w - R)} Q ${w} 0 ${w} ${R} V ${Math.max(R, bodyH - br)}`;
+  if (br) d += ` Q ${w} ${bodyH} ${w - br} ${bodyH}`;
+  else d += ` V ${bodyH} H 0 V ${R} Q 0 0 ${R} 0 Z`;
+  if (br) {
+    if (tab) d += ` H ${NX + NW} V ${h} H ${NX} V ${bodyH}`;
+    d += ` H ${br} Q 0 ${bodyH} 0 ${bodyH - br} V ${R} Q 0 0 ${R} 0 Z`;
+  }
+  return d;
+}
+
+function controlTopPath(w, h) {
+  const bodyH = h;
+  let d = `M ${R} 0 H ${NX} V ${NH} H ${NX + NW} V 0 H ${Math.max(R, w - R)} Q ${w} 0 ${w} ${R} V ${bodyH} H 0 V ${R} Q 0 0 ${R} 0 Z`;
+  return d;
+}
+
+function bottomPath(w, h) {
+  const bodyH = h - NH;
+  return `M 0 0 H ${w} V ${bodyH - R} Q ${w} ${bodyH} ${w - R} ${bodyH} H ${NX + NW} V ${h} H ${NX} V ${bodyH} H ${R} Q 0 ${bodyH} 0 ${bodyH - R} Z`;
+}
+
+function hatPath(w, h, tab = true) {
+  const bodyH = h - (tab ? NH : 0);
+  const top = `M 0 ${R + 8} C 0 2, 8 0, 20 0 H ${Math.max(R, w - R)} Q ${w} 0 ${w} ${R}`;
+  if (!tab) return `${top} V ${bodyH} H 0 V ${R + 8} Z`;
+  return `${top} V ${bodyH - R} Q ${w} ${bodyH} ${w - R} ${bodyH} H ${NX + NW} V ${h} H ${NX} V ${bodyH} H ${R} Q 0 ${bodyH} 0 ${bodyH - R} V ${R + 8} Z`;
+}
+
+function reporterPath(w, h) {
+  const mid = h / 2;
+  return `M ${R} 0 H ${w - R} Q ${w} 0 ${w} ${R} V ${mid - 7} L ${w - 3} ${mid - 2} V ${mid + 2} L ${w} ${mid + 7} V ${h - R} Q ${w} ${h} ${w - R} ${h} H ${R} Q 0 ${h} 0 ${h - R} V ${R} Q 0 0 ${R} 0 Z`;
+}
+
+function pathFor(shape, w, h) {
+  if (shape === 'hat') return hatPath(w, h, true);
+  if (shape === 'hat-control-top') return hatPath(w, h, false);
+  if (shape === 'control-top') return controlTopPath(w, h);
+  if (shape === 'bottom') return bottomPath(w, h);
+  if (shape === 'reporter') return reporterPath(w, h);
+  return statementPath(w, h);
+}
+
 export function createBlockEditor(options) {
   const {
-    host, profile = 'flow', getDefs, getDef, getScript, newId,
+    host, profile = 'flow', getDefs, getDef, newId,
     onApply = () => {}, onBeforeEdit = () => {}, onStatus = () => {}, readOnly = false,
   } = options;
 
@@ -25,42 +121,38 @@ export function createBlockEditor(options) {
   let warnings = [];
   let removed = new Set();
   let selectedId = null;
-  let search = '';
-  let collapsed = new Set();
+  let activeCategory = null;
   let signature = '';
   let applying = false;
   let applyTimer = 0;
   let drag = null;
-  let lastPointer = null;
+  let pan = null;
+  let zoom = 1;
 
   host.classList.add('blk-host');
   host.innerHTML = `
     <div class="blk-shell">
       <aside class="blk-toolbox" aria-label="Block toolbox">
-        <div class="blk-toolbox-head">
-          <b>Blocks</b>
-          <button type="button" class="blk-mini" data-blk="collapse" title="Collapse toolbox">⟨</button>
-        </div>
-        <label class="blk-search"><span class="blk-search-icon">⌕</span>
-          <input type="search" data-blk="search" placeholder="Search ${profile === 'game' ? 'game' : 'Discord'} blocks…" aria-label="Search blocks" />
-        </label>
         <div class="blk-cats" data-blk="cats"></div>
       </aside>
+      <div class="blk-flyout" data-blk="flyout" hidden>
+        <div class="blk-flyout-items" data-blk="flyout-items"></div>
+      </div>
       <div class="blk-workspace">
-        <div class="blk-toolbar">
-          <span class="blk-toolbar-title">${profile === 'game' ? 'Game blocks' : 'Discord blocks'}</span>
-          <span class="blk-toolbar-hint">Drag blocks into the stack. Values snap into sockets.</span>
-          <span class="blk-toolbar-spacer"></span>
-          <button type="button" class="blk-mini" data-blk="undo" title="Undo (Ctrl+Z)">↶</button>
-          <button type="button" class="blk-mini" data-blk="redo" title="Redo (Ctrl+Shift+Z)">↷</button>
-          <button type="button" class="blk-mini" data-blk="fit" title="Scroll to top">⤒</button>
-        </div>
         <div class="blk-canvas" data-blk="canvas" tabindex="0">
-          <div class="blk-empty" data-blk="empty" hidden><b>No blocks yet.</b><span>Drag an event or action from the toolbox to start.</span></div>
           <div class="blk-stacks" data-blk="stacks"></div>
-          <div class="blk-trash" data-blk="trash" hidden>Drop here to delete</div>
         </div>
-        <div class="blk-status" data-blk="status">Ready</div>
+        <div class="blk-controls">
+          <div class="blk-zoom">
+            <button type="button" data-blk="zoom-in" title="Zoom in">+</button>
+            <button type="button" data-blk="zoom-out" title="Zoom out">−</button>
+            <button type="button" data-blk="zoom-reset" title="Center workspace"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5"/></svg></button>
+          </div>
+          <div class="blk-trash" data-blk="trash" data-trash aria-label="Delete blocks">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6l1 2h4v2H4V5h4l1-2Zm-2 6h10l-1 12H8L7 9Zm3 2v8h1v-8h-1Zm3 0v8h1v-8h-1Z"/></svg>
+          </div>
+        </div>
+        <div class="blk-status" data-blk="status" hidden></div>
       </div>
     </div>`;
 
@@ -68,9 +160,11 @@ export function createBlockEditor(options) {
   const canvas = $('canvas');
   const stacksHost = $('stacks');
   const catsHost = $('cats');
+  const flyout = $('flyout');
+  const flyoutItems = $('flyout-items');
   const statusEl = $('status');
-  const emptyEl = $('empty');
   const trashEl = $('trash');
+  const controlsEl = host.querySelector('.blk-controls');
 
   /* ---------------------------------------------------------------------- */
   /* Registry helpers                                                       */
@@ -137,82 +231,91 @@ export function createBlockEditor(options) {
   /* ---------------------------------------------------------------------- */
 
   function renderToolbox() {
-    const groups = paletteGroups(defs(), profile, search);
+    const groups = paletteGroups(defs(), profile);
+    if (activeCategory && !groups.some((group) => group.category === activeCategory)) activeCategory = null;
     catsHost.innerHTML = groups.map((group) => {
-      const open = !collapsed.has(group.category) || Boolean(search);
-      return `<section class="blk-cat ${open ? 'open' : ''}" data-cat="${esc(group.category)}">
-        <button type="button" class="blk-cat-head" data-blk="cat-toggle" data-cat="${esc(group.category)}">
-          <span class="blk-caret">${open ? '▾' : '▸'}</span>${esc(group.category)}
-          <small>${group.items.length}</small>
-        </button>
-        <div class="blk-cat-items" ${open ? '' : 'hidden'}>
-          ${group.items.map((item) => `<button type="button" class="blk-tool" data-tool="${esc(item.type)}" title="${esc(item.description || item.title)}">
-            <i style="--blk-color:${esc(item.color || '#64748b')}"></i>
-            <span>${esc(item.title)}</span>
-            <em>${isReporter(item) ? 'value' : defSpecial(item)}</em>
-          </button>`).join('')}
-        </div>
-      </section>`;
-    }).join('') || '<div class="blk-tool-empty">No blocks match that search.</div>';
+      const active = group.category === activeCategory;
+      const theme = themeFor({ category: group.category });
+      return `<button type="button" class="blk-cat-head ${active ? 'on' : ''}" data-blk="cat-toggle" data-cat="${esc(group.category)}" style="--blk:${theme.primary}">
+        <i class="blk-cat-swatch"></i><span>${esc(group.category)}</span>
+      </button>`;
+    }).join('');
+    renderFlyout(groups);
   }
 
-  function defSpecial(item) {
-    if (item.trigger) return 'event';
-    if (item.special === 'entry') return 'event';
-    if (controlLayout(item, profile)) return 'control';
-    return 'action';
+  function renderFlyout(groups = paletteGroups(defs(), profile)) {
+    const group = groups.find((item) => item.category === activeCategory);
+    if (!group) { flyout.hidden = true; flyoutItems.innerHTML = ''; return; }
+    flyout.hidden = false;
+    flyoutItems.innerHTML = group.items.map((item) => {
+      const theme = themeFor(item);
+      return `<button type="button" class="blk-tool" data-tool="${esc(item.type)}" title="${esc(item.description || item.title)}"
+        style="--blk:${theme.primary};--blk-dark:${theme.dark}"><span>${esc(item.title)}</span></button>`;
+    }).join('') || '<div class="blk-tool-empty">No blocks here.</div>';
   }
 
   function renderBlock(block, owner, slotId) {
     if (!block) return '';
-    if (block.shape === 'jump') return `<div class="blk-block blk-jump" data-block="${esc(block.id)}"><span>↪</span> continues at ${esc(def(block.type)?.title || block.type)}</div>`;
+    if (block.shape === 'jump') {
+      return `<div class="blk-jump" data-block="${esc(block.id)}"><span>↪</span> ${esc(def(block.type)?.title || block.type)}</div>`;
+    }
     const definition = def(block.type);
-    if (!definition) return `<div class="blk-block blk-unknown" data-block="${esc(block.id)}">Unknown block: ${esc(block.type)}</div>`;
-    const color = definition.color || '#64748b';
+    if (!definition) return `<div class="blk-unknown" data-block="${esc(block.id)}">Unknown block: ${esc(block.type)}</div>`;
+    const theme = themeFor(definition);
     const isHat = block.shape === 'hat';
     const isReporterBlock = block.shape === 'reporter';
     const layout = controlLayout(definition, profile);
+    const slotDefs = layout?.slots || (Object.keys(block.slots || {}).length ? [{ id: 'next', label: '' }] : []);
+    const hasSlots = slotDefs.length > 0;
     const title = block.ref ? `${definition.title} · ${block.outPin || ''}` : definition.title;
     const selected = block.id === selectedId;
-    const classes = ['blk-block', isReporterBlock ? 'blk-reporter' : 'blk-statement', isHat ? 'blk-hat' : '', selected ? 'sel' : ''].filter(Boolean).join(' ');
+    const classes = ['blk-block', isReporterBlock ? 'blk-reporter' : 'blk-statement', isHat ? 'blk-hat' : '', hasSlots ? 'blk-control' : '', selected ? 'blk-selected' : ''].filter(Boolean).join(' ');
 
-    const fields = asArray(definition.fields).filter((field) => !field.hidden);
-    const fieldHtml = fields.map((field) => renderField(block, field)).join('');
-    const inputPins = dataPins(definition, 'inputs').filter((pin) => !fields.some((field) => field.key === pin.id));
+    const fields = asArray(definition.fields).filter((field) => !field.hidden).map((field) => renderField(block, field)).join('');
+    const inputPins = dataPins(definition, 'inputs').filter((pin) => !asArray(definition.fields).some((field) => field.key === pin.id));
     const sockets = inputPins.map((pin) => {
       const socket = block.inputs?.[pin.id];
-      const label = pin.label || pin.id;
-      const inside = socket?.block ? renderBlock(socket.block, block, pin.id) : '';
-      return `<span class="blk-socket-wrap"><span class="blk-socket-label">${esc(label)}</span>
+      return `<span class="blk-input"><span class="blk-label">${esc(pin.label || pin.id)}</span>
         <span class="blk-socket ${socket?.block ? 'filled' : ''}" data-socket="${esc(block.id)}:${esc(pin.id)}" title="${esc(pin.type || 'any')}">
-          ${inside || '<span class="blk-socket-empty">◌ value</span>'}
+          ${socket?.block ? renderBlock(socket.block, block, pin.id) : '<span class="blk-socket-empty"></span>'}
         </span></span>`;
     }).join('');
 
-    const slots = layout ? layout.slots.map((slot) => `
-      <div class="blk-clabel">${esc(slot.label)}</div>
-      <div class="blk-cslot" data-slot="${esc(block.id)}:${esc(slot.id)}">
-        <div class="blk-stack" data-list="slot:${esc(block.id)}:${esc(slot.id)}">
-          ${asArray(block.slots?.[slot.id]).map((child) => renderBlock(child, block, slot.id)).join('')}
-        </div>
-        <div class="blk-slot-empty">drop blocks</div>
-      </div>`).join('') + `<div class="blk-clabel blk-after-label">${esc(layout.shape === 'loop' ? 'after loop' : 'after')}</div>` : '';
-
-    return `<div class="${classes}" data-block="${esc(block.id)}" style="--blk-color:${esc(color)}">
-      <div class="blk-head">
-        <span class="blk-grip" aria-hidden="true">⠿</span>
+    const topShape = isReporterBlock ? 'reporter' : isHat ? (hasSlots ? 'hat-control-top' : 'hat') : hasSlots ? 'control-top' : 'top';
+    const top = `<div class="blk-top blk-surface" data-shape="${topShape}" style="--blk:${theme.primary};--blk-dark:${theme.dark}">
+      <svg class="blk-shape" aria-hidden="true"></svg>
+      <div class="blk-row">
         <span class="blk-title">${esc(title)}</span>
-        ${block.outPin ? `<span class="blk-outpin">${esc(block.outPin)}</span>` : ''}
-        ${readOnly ? '' : `<button type="button" class="blk-del" data-del="${esc(block.id)}" title="Delete block" aria-label="Delete ${esc(title)}">×</button>`}
+        ${fields}${sockets}
       </div>
-      ${fieldHtml || sockets ? `<div class="blk-body">${fieldHtml}${sockets}</div>` : ''}
-      ${slots}
+    </div>`;
+
+    if (!hasSlots) {
+      return `<div class="${classes}" data-block="${esc(block.id)}" style="--blk:${theme.primary};--blk-dark:${theme.dark}">${top}</div>`;
+    }
+
+    const slots = slotDefs.map((slot, index) => `
+      <div class="blk-slot">
+        ${index > 0 && slot.label ? `<div class="blk-slot-label" style="--blk:${theme.primary};--blk-dark:${theme.dark}"><span>${esc(slot.label)}</span></div>` : ''}
+        <div class="blk-slot-body">
+          <div class="blk-arm" style="--blk:${theme.primary};--blk-dark:${theme.dark}"></div>
+          <div class="blk-stack" data-list="slot:${esc(block.id)}:${esc(slot.id)}">
+            ${asArray(block.slots?.[slot.id]).map((child) => renderBlock(child, block, slot.id)).join('')}
+          </div>
+          <div class="blk-arm blk-arm-right" style="--blk:${theme.primary};--blk-dark:${theme.dark}"></div>
+        </div>
+      </div>`).join('');
+
+    return `<div class="${classes}" data-block="${esc(block.id)}" style="--blk:${theme.primary};--blk-dark:${theme.dark}">
+      ${top}
+      <div class="blk-slots">${slots}</div>
+      <div class="blk-bottom blk-surface" data-shape="bottom" style="--blk:${theme.primary};--blk-dark:${theme.dark}"><svg class="blk-shape" aria-hidden="true"></svg></div>
     </div>`;
   }
 
   function renderField(block, field) {
     const value = block.fields?.[field.key] ?? field.default ?? '';
-    const label = `<span class="blk-field-label">${esc(field.label || field.key)}</span>`;
+    const label = field.label && field.label !== field.key ? `<span class="blk-label">${esc(field.label)}</span>` : '';
     if (field.type === 'checkbox') {
       return `<label class="blk-field blk-check">${label}<input type="checkbox" data-field="${esc(block.id)}:${esc(field.key)}" ${value ? 'checked' : ''} ${readOnly ? 'disabled' : ''} /></label>`;
     }
@@ -227,24 +330,41 @@ export function createBlockEditor(options) {
       </select></label>`;
     }
     if (field.type === 'color') {
-      return `<label class="blk-field blk-color">${label}<input type="color" value="${esc(/^#[0-9a-f]{6}$/i.test(String(value)) ? value : '#64748b')}" data-field="${esc(block.id)}:${esc(field.key)}" ${readOnly ? 'disabled' : ''} /></label>`;
+      return `<label class="blk-field blk-color">${label}<input type="color" value="${esc(/^#[0-9a-f]{6}$/i.test(String(value)) ? value : '#5b80a6')}" data-field="${esc(block.id)}:${esc(field.key)}" ${readOnly ? 'disabled' : ''} /></label>`;
     }
     const type = field.type === 'number' ? 'number' : 'text';
-    const rows = Number(field.rows) || 0;
-    return `<label class="blk-field ${rows > 1 ? 'blk-wide' : ''}">${label}<input type="${type}" value="${esc(value)}" data-field="${esc(block.id)}:${esc(field.key)}"
+    return `<label class="blk-field">${label}<input type="${type}" value="${esc(value)}" data-field="${esc(block.id)}:${esc(field.key)}"
       placeholder="${esc(field.placeholder || '')}" ${readOnly ? 'disabled' : ''} /></label>`;
+  }
+
+  function paintSurface(surface) {
+    const svg = surface?.querySelector?.('.blk-shape');
+    if (!svg || !surface.offsetParent) return;
+    const w = Math.max(1, Math.round(surface.offsetWidth));
+    const h = Math.max(1, Math.round(surface.offsetHeight));
+    const d = pathFor(surface.dataset.shape, w, h);
+    svg.innerHTML = `<path class="blk-shadow" d="${d}" transform="translate(0 4)"></path><path class="blk-main" d="${d}"></path>`;
+  }
+
+  function paintPaths() {
+    if (!host.offsetParent) return;
+    host.querySelectorAll('.blk-surface[data-shape]').forEach(paintSurface);
   }
 
   function render() {
     stacksHost.innerHTML = stacks.map((stack, index) => `<div class="blk-root-stack" data-list="root:${index}">
       ${stack.map((block) => renderBlock(block, null, null)).join('')}
     </div>`).join('');
-    emptyEl.hidden = stacks.length > 0;
+    stacksHost.style.zoom = String(zoom);
+    surfaceResize.disconnect();
+    host.querySelectorAll('.blk-surface[data-shape]').forEach((surface) => surfaceResize.observe(surface));
+    controlsEl.classList.toggle('at-top', canvas.scrollTop < 30);
     const count = stacks.reduce((sum, stack) => sum + stack.length, 0);
     const report = warnings.length ? ` · ${warnings.length} note${warnings.length === 1 ? '' : 's'}` : '';
     status(`${count} block${count === 1 ? '' : 's'} in ${stacks.length} stack${stacks.length === 1 ? '' : 's'}${report}`);
     if (warnings.length) statusEl.title = warnings.join('\n');
     else statusEl.removeAttribute('title');
+    requestAnimationFrame(paintPaths);
   }
 
   /* ---------------------------------------------------------------------- */
@@ -312,18 +432,22 @@ export function createBlockEditor(options) {
     if (!definition) return null;
     const block = createBlock(definition, profile, newId());
     if (isReporter(definition) && !socket) {
-      status('Value blocks go inside a value socket — drag it next to a field.');
+      status('Value blocks go inside a value socket.');
       return null;
     }
     onBeforeEdit();
     if (socket) attachSocket(socket.owner, socket.pin, block);
     else if (list) insertBlock(list, index, block);
     else {
-      const root = blockShape(definition, profile) === 'hat'
+      const hatStack = blockShape(definition, profile) === 'hat'
         ? null
         : stacks.find((stack) => stack.length && blockShape(def(stack[0].type), profile) === 'hat');
-      if (root) root.push(block);
-      else {
+      if (hatStack) {
+        const hat = hatStack[0];
+        hat.slots = hat.slots || {};
+        hat.slots.next = hat.slots.next || [];
+        hat.slots.next.push(block);
+      } else {
         if (!stacks.length) stacks.push([]);
         stacks[stacks.length - 1].push(block);
       }
@@ -339,11 +463,10 @@ export function createBlockEditor(options) {
     if (!spot || readOnly) return;
     const copy = cloneBlockDeep(spot.block, () => newId());
     if (spot.socketPin) {
-      status('A socket holds one value block — drag another onto it to replace this one.');
+      status('A socket holds one value block.');
       return;
-    } else {
-      insertBlock(spot.list, spot.index + 1, copy);
     }
+    insertBlock(spot.list, spot.index + 1, copy);
     selectedId = copy.id;
     changed({ structural: false });
   }
@@ -397,7 +520,6 @@ export function createBlockEditor(options) {
   function startDrag(event, block, mode) {
     if (readOnly || event.button > 0) return;
     drag = { block, mode, startX: event.clientX, startY: event.clientY, active: false, ghost: null, source: block ? locate(block.id) : null };
-    lastPointer = { x: event.clientX, y: event.clientY };
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp, { once: true });
     window.addEventListener('pointercancel', cancelDrag, { once: true });
@@ -405,22 +527,21 @@ export function createBlockEditor(options) {
 
   function onPointerMove(event) {
     if (!drag) return;
-    lastPointer = { x: event.clientX, y: event.clientY };
     if (!drag.active) {
       if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < 5) return;
       drag.active = true;
       if (drag.mode === 'new') drag.block = createBlock(def(drag.type), profile, newId());
       if (!drag.block) return;
+      const theme = themeFor(def(drag.block.type));
       drag.ghost = document.createElement('div');
       drag.ghost.className = 'blk-ghost';
-      drag.ghost.innerHTML = `<span class="blk-ghost-chip" style="--blk-color:${esc(def(drag.block.type)?.color || '#64748b')}">${esc(def(drag.block.type)?.title || drag.block.type)}</span>`;
+      drag.ghost.innerHTML = `<span class="blk-ghost-chip" style="--blk:${theme.primary};--blk-dark:${theme.dark}">${esc(def(drag.block.type)?.title || drag.block.type)}</span>`;
       document.body.append(drag.ghost);
-      trashEl.hidden = false;
       document.body.classList.add('blk-dragging');
       const original = canvas.querySelector(`[data-block="${CSS.escape(drag.block.id)}"]`);
-      if (original) original.classList.add('dragging');
+      if (original) original.classList.add('blk-dragging-block');
     }
-    drag.ghost.style.transform = `translate(${event.clientX + 12}px, ${event.clientY + 10}px) rotate(-1.5deg)`;
+    drag.ghost.style.transform = `translate(${event.clientX + 14}px, ${event.clientY + 12}px)`;
     highlightDropTarget(event.clientX, event.clientY);
   }
 
@@ -446,7 +567,8 @@ export function createBlockEditor(options) {
   function highlightDropTarget(x, y) {
     canvas.querySelectorAll('.blk-drop').forEach((node) => node.classList.remove('blk-drop'));
     const target = targetAt(x, y);
-    if (!target || target.kind === 'trash') { if (target?.kind === 'trash') trashEl.classList.add('hot'); return; }
+    if (!target) return;
+    if (target.kind === 'trash') { trashEl.classList.add('hot'); return; }
     trashEl.classList.remove('hot');
     if (target.kind === 'socket') target.element.classList.add('blk-drop');
     else if (target.kind === 'list') target.element.classList.add('blk-drop');
@@ -457,7 +579,6 @@ export function createBlockEditor(options) {
     const target = targetAt(x, y);
     const block = drag?.block;
     const mode = drag?.mode;
-    const source = drag?.source;
     cancelGhost();
     if (!target || !block) return false;
     if (target.kind === 'trash') {
@@ -510,8 +631,8 @@ export function createBlockEditor(options) {
     const id = drag.block?.id;
     drag = null;
     document.body.classList.remove('blk-dragging');
-    trashEl.hidden = true;
-    canvas.querySelectorAll('.dragging').forEach((node) => node.classList.remove('dragging'));
+    trashEl.classList.remove('hot');
+    canvas.querySelectorAll('.blk-dragging-block').forEach((node) => node.classList.remove('blk-dragging-block'));
     canvas.querySelectorAll('.blk-drop').forEach((node) => node.classList.remove('blk-drop'));
     if (!wasActive && id) { selectedId = id; render(); }
   }
@@ -519,9 +640,8 @@ export function createBlockEditor(options) {
   function cancelGhost() {
     drag?.ghost?.remove();
     if (drag) drag.ghost = null;
-    trashEl.hidden = true;
     trashEl.classList.remove('hot');
-    canvas.querySelectorAll('.dragging').forEach((node) => node.classList.remove('dragging'));
+    canvas.querySelectorAll('.blk-dragging-block').forEach((node) => node.classList.remove('blk-dragging-block'));
     canvas.querySelectorAll('.blk-drop').forEach((node) => node.classList.remove('blk-drop'));
     document.body.classList.remove('blk-dragging');
   }
@@ -537,15 +657,14 @@ export function createBlockEditor(options) {
   /* ---------------------------------------------------------------------- */
 
   let suppressClick = 0;
+
+  function setZoom(next) {
+    zoom = Math.max(0.4, Math.min(1.8, Math.round(next * 10) / 10));
+    stacksHost.style.zoom = String(zoom);
+    requestAnimationFrame(paintPaths);
+  }
+
   host.addEventListener('pointerdown', (event) => {
-    const del = event.target.closest('[data-del]');
-    if (del) {
-      event.stopPropagation();
-      if (readOnly) return;
-      removeBlock(del.dataset.del);
-      changed({ structural: true });
-      return;
-    }
     const tool = event.target.closest('[data-tool]');
     if (tool) {
       event.preventDefault();
@@ -562,27 +681,51 @@ export function createBlockEditor(options) {
       startDrag(event, block, 'move');
       return;
     }
+    if (event.target.closest('.blk-canvas')) startPan(event);
   });
+
+  function startPan(event) {
+    if (event.button > 0) return;
+    pan = { x: event.clientX, y: event.clientY, left: canvas.scrollLeft, top: canvas.scrollTop, moved: false };
+    canvas.classList.add('panning');
+    window.addEventListener('pointermove', onPanMove);
+    window.addEventListener('pointerup', endPan, { once: true });
+  }
+
+  function onPanMove(event) {
+    if (!pan) return;
+    const dx = event.clientX - pan.x;
+    const dy = event.clientY - pan.y;
+    if (!pan.moved && Math.hypot(dx, dy) < 4) return;
+    pan.moved = true;
+    canvas.scrollLeft = pan.left - dx;
+    canvas.scrollTop = pan.top - dy;
+  }
+
+  function endPan() {
+    if (!pan) return;
+    const moved = pan.moved;
+    pan = null;
+    canvas.classList.remove('panning');
+    window.removeEventListener('pointermove', onPanMove);
+    if (moved) suppressClick = Date.now() + 200;
+  }
 
   host.addEventListener('click', (event) => {
     if (Date.now() < suppressClick) { event.preventDefault(); return; }
-    const toggle = event.target.closest('[data-blk="cat-toggle"]');
-    if (toggle) {
-      const category = toggle.dataset.cat;
-      if (collapsed.has(category)) collapsed.delete(category); else collapsed.add(category);
+    const category = event.target.closest('[data-blk="cat-toggle"]');
+    if (category) {
+      activeCategory = activeCategory === category.dataset.cat ? null : category.dataset.cat;
       renderToolbox();
       return;
     }
-    if (event.target.closest('[data-blk="collapse"]')) {
-      host.classList.toggle('toolbox-collapsed');
+    if (event.target.closest('[data-blk="zoom-in"]')) { setZoom(zoom + 0.1); return; }
+    if (event.target.closest('[data-blk="zoom-out"]')) { setZoom(zoom - 0.1); return; }
+    if (event.target.closest('[data-blk="zoom-reset"]')) {
+      setZoom(1);
+      canvas.scrollTo({ top: 0, left: 0, behavior: 'smooth' });
       return;
     }
-    if (event.target.closest('[data-blk="fit"]')) {
-      canvas.scrollTo({ top: 0, behavior: 'smooth' });
-      return;
-    }
-    if (event.target.closest('[data-blk="undo"]')) { options.onUndo?.(); return; }
-    if (event.target.closest('[data-blk="redo"]')) { options.onRedo?.(); return; }
     const tool = event.target.closest('[data-tool]');
     if (tool) {
       const spot = selectedId ? locate(selectedId) : null;
@@ -601,23 +744,24 @@ export function createBlockEditor(options) {
       render();
       return;
     }
-    if (event.target.closest('.blk-canvas')) { selectedId = null; render(); }
+    if (event.target.closest('.blk-canvas')) {
+      selectedId = null;
+      if (activeCategory) { activeCategory = null; renderToolbox(); }
+      render();
+    }
   });
 
   host.addEventListener('input', (event) => {
     const input = event.target.closest('[data-field]');
-    if (input) {
-      const [blockId, key] = input.dataset.field.split(':');
-      const block = locate(blockId)?.block;
-      const field = asArray(def(block?.type)?.fields).find((item) => item.key === key);
-      if (!block || !field) return;
-      let value = input.type === 'checkbox' ? input.checked : input.value;
-      if (field.type === 'number') value = Number(value);
-      block.fields[key] = value;
-      changed({ structural: false });
-      return;
-    }
-    if (event.target.closest('[data-blk="search"]')) return;
+    if (!input) return;
+    const [blockId, key] = input.dataset.field.split(':');
+    const block = locate(blockId)?.block;
+    const field = asArray(def(block?.type)?.fields).find((item) => item.key === key);
+    if (!block || !field) return;
+    let value = input.type === 'checkbox' ? input.checked : input.value;
+    if (field.type === 'number') value = Number(value);
+    block.fields[key] = value;
+    changed({ structural: false });
   });
 
   host.addEventListener('change', (event) => {
@@ -626,6 +770,11 @@ export function createBlockEditor(options) {
 
   host.addEventListener('keydown', (event) => {
     if (event.target.matches('input, select, textarea, button')) return;
+    if (event.key === 'Escape' && activeCategory) {
+      activeCategory = null;
+      renderToolbox();
+      return;
+    }
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z') {
       event.preventDefault();
       if (event.shiftKey) options.onRedo?.(); else options.onUndo?.();
@@ -647,16 +796,21 @@ export function createBlockEditor(options) {
     }
   });
 
-  host.addEventListener('input', (event) => {
-    const searchInput = event.target.closest('[data-blk="search"]');
-    if (!searchInput) return;
-    search = searchInput.value;
-    renderToolbox();
+  canvas.addEventListener('scroll', () => controlsEl.classList.toggle('at-top', canvas.scrollTop < 30), { passive: true });
+
+  const resize = new ResizeObserver(() => requestAnimationFrame(paintPaths));
+  resize.observe(canvas);
+  resize.observe(stacksHost);
+  const surfaceResize = new ResizeObserver((entries) => {
+    for (const entry of entries) paintSurface(entry.target);
   });
+  if (document.fonts?.ready) document.fonts.ready.then(() => paintPaths());
 
   function destroy() {
     clearTimeout(applyTimer);
     cancelDrag();
+    resize.disconnect();
+    surfaceResize.disconnect();
     host.innerHTML = '';
     host.classList.remove('blk-host');
   }

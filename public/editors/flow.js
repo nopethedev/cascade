@@ -194,10 +194,6 @@ function ensureBlockEditor() {
       script.graph = graphFromBlocks(stacks, script, { getDef: blockDef, profile: 'flow', removed });
       commit();
     },
-    onStatus: (text) => {
-      const el = $('flow-status-text');
-      if (el) el.textContent = text;
-    },
     onUndo: () => undo(),
     onRedo: () => redo(),
   });
@@ -213,6 +209,7 @@ function setViewMode(mode) {
   viewMode = mode;
   const column = document.querySelector('.flow-canvas-col');
   column?.classList.toggle('blocks-mode', mode === 'blocks');
+  document.querySelector('.flow-topbar')?.classList.toggle('blocks-mode', mode === 'blocks');
   $('flow-mode-nodes')?.classList.toggle('on', mode === 'nodes');
   $('flow-mode-blocks')?.classList.toggle('on', mode === 'blocks');
   const host = $('flow-block-host');
@@ -221,8 +218,6 @@ function setViewMode(mode) {
     const editor = ensureBlockEditor();
     editor?.load(activeScript(), { force: true });
     host?.querySelector('.blk-canvas')?.focus?.();
-    const text = $('flow-status-text');
-    if (text) text.textContent = 'Block mode — the same graph, as stacks.';
   } else {
     blockEditor?.commit();
     renderAll();
