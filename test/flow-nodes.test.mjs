@@ -210,6 +210,8 @@ test('variable scopes are isolated and persistent scopes use the database', asyn
     assert.equal((await runtime.op(b, 'data.varGet', { name: 'xp', scope: 'user' })).value, 10);
     assert.equal((await runtime.op(b, 'data.varGet', { name: 'xp', scope: 'guild' })).value, undefined);
     assert.equal((await runtime.op(a, 'data.varDelete', { name: 'local', scope: 'flow' })).deleted, true);
+    await runtime.op(a, 'data.varSet', { name: 'legacy', scope: 'script', value: 4 });
+    assert.equal((await runtime.op({ scriptId: 's1' }, 'data.varGet', { name: 'legacy', scope: 'script' })).value, 4);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -31,6 +31,7 @@ export function createFlowRuntime({ client, project = {}, deps = {} }) {
 
   /* --------------------------------------------------------- value helpers */
   const eventVariables = new Map();
+  const scriptVariables = new Map();
   const persistentBackend = () => db;
 
   function jsType(value) {
@@ -127,6 +128,14 @@ export function createFlowRuntime({ client, project = {}, deps = {} }) {
 
   function memoryScope(ctx, scope) {
     if (scope === 'global') return globals;
+    if (scope === 'script') {
+      // Legacy saved projects used a script-wide scope. Keep that lifetime so
+      // counters survive between invocations instead of silently resetting.
+      const key = str(ctx?.scriptId || 'flow');
+      let store = scriptVariables.get(key);
+      if (!store) { store = Object.create(null); scriptVariables.set(key, store); }
+      return store;
+    }
     if (scope === 'event') {
       const key = str(ctx?.eventId || ctx?.scriptId || 'event');
       let store = eventVariables.get(key);
