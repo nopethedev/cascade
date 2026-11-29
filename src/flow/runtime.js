@@ -29,6 +29,32 @@ export function createFlowRuntime({ client, project = {}, deps = {} }) {
   };
   const guildOf = (ctx, value) => value || ctx?.guild || ctx?.interaction?.guild || ctx?.message?.guild || null;
 
+  function invokeRoot(name, ctx, args = {}) {
+    const guild = guildOf(ctx, args.guild);
+    const channel = channelOf(ctx, args.channel);
+    const member = memberOf(ctx, args.member);
+    const userId = str(args.userId);
+    const roleId = str(args.roleId);
+    const roots = {
+      client,
+      channel,
+      guild,
+      member,
+      message: ctx?.message || ctx?.newMessage || null,
+      interaction: ctx?.interaction || null,
+      thread: channel || channelOf(ctx, args.thread),
+      user: ctx?.user || ctx?.author || ctx?.interaction?.user || (userId ? client?.users?.cache?.get(userId) : null),
+      role: (roleId ? guild?.roles?.cache?.get(roleId) : null) || ctx?.role || null,
+      voice: (member?.voice && typeof member.voice === 'object' ? member.voice : null) || ctx?.newState || ctx?.oldState || null,
+      presence: ctx?.newPresence || ctx?.oldPresence || null,
+    };
+    if (roots[name]) return roots[name];
+    const [head, ...rest] = String(name).split('.');
+    let value = roots[head] || null;
+    for (const key of rest) value = value ? value[key] : null;
+    return value || null;
+  }
+
   function interpolate(template, values = {}) {
     return str(template).replace(/\{([\w.-]+)\}/g, (_, key) => str(values[key] ?? globals[key] ?? '', ''));
   }
@@ -408,6 +434,22 @@ export function createFlowRuntime({ client, project = {}, deps = {} }) {
           await ctx.interaction[method]({ content: 'Something went wrong. Please try again.', ephemeral: true }).catch(() => {});
         }
         return {};
+      }
+      case 'discord.invoke': {
+        const targetName = str(args.dcTarget);
+        const method = str(args.dcMethod);
+        const target = invokeRoot(targetName, ctx, args);
+        if (!target) throw new Error(`discord.invoke: “${targetName}” is not available for this event`);
+        if (!/^[A-Za-z][A-Za-z0-9]*$/.test(method) || typeof target[method] !== 'function') {
+          throw new Error(`discord.invoke: ${targetName}.${method}() is not available in this discord.js version`);
+        }
+        const mode = str(args.dcMode, 'args');
+        let callArgs;
+        if (mode === 'object') callArgs = [obj(args.options)];
+        else if (mode === 'mixed') callArgs = [args.id ?? '', obj(args.options)];
+        else callArgs = arr(args.dcKeys).map((key) => args[key]).filter((value) => value !== undefined && value !== '');
+        const result = await target[method](...callArgs);
+        return { result };
       }
       case 'discord.interaction.reply':
       case 'discord.interaction.followUp':

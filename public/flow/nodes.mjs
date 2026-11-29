@@ -2,6 +2,8 @@
    A node definition describes its typed pins, inspector fields and the
    runtime operation the compiler emits. Keep this file browser-safe. */
 
+import { FLOW_EXTRA_NODES } from './blocks-extra.mjs';
+
 const EXEC = 'exec';
 const T = {
   any: 'any', string: 'string', number: 'number', boolean: 'boolean', json: 'json',
@@ -502,6 +504,8 @@ export const NODE_LIBRARY = [
   action('mock-event', 'Mock Event', 'Testing', 'test.mock', [], [field('payload', 'Payload', 'json', { rows: 4, default: {} })], { outputs: [pin('payload', 'Payload', 'json')], icon: 'MK' }),
   action('test-assert', 'Test Assertion', 'Testing', 'test.assert', [pin('actual', 'Actual', 'any'), pin('expected', 'Expected', 'any')], [field('message', 'Description', 'text', { default: 'value matches' })], { icon: 'TA' }),
 ];
+
+NODE_LIBRARY.push(...FLOW_EXTRA_NODES);
 
 export const NODE_BY_TYPE = new Map(NODE_LIBRARY.map((n) => [n.type, n]));
 export const NODE_CATEGORIES = [...new Set(NODE_LIBRARY.map((n) => n.category))];

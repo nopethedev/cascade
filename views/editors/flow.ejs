@@ -1,5 +1,6 @@
 <%- include('../partials/head', { title: file.filename, appMode: true, app: kind.id, shellClass: 'shell shell-wide' }) %>
 <link rel="stylesheet" href="/public/flow/flow.css" />
+<link rel="stylesheet" href="/public/blocks/blocks.css" />
 <%- include('../partials/editor-bar', { file, kind }) %>
 
 <div class="flow-shell" id="flow-shell">
@@ -62,6 +63,10 @@
     <button class="flow-btn icon" type="button" id="flow-redo" title="Redo (Ctrl+Shift+Z)"><span data-lucide="redo-2"></span></button>
     <button class="flow-btn icon" type="button" id="flow-fit" title="Fit graph (F)"><span data-lucide="maximize-2"></span></button>
     <button class="flow-btn icon" type="button" id="flow-layout" title="Auto layout"><span data-lucide="layout-grid"></span></button>
+    <div class="blk-switch" role="group" aria-label="Coding mode">
+      <button type="button" id="flow-mode-nodes" class="on" title="Node graph editor">Nodes</button>
+      <button type="button" id="flow-mode-blocks" title="Block coding editor">Blocks</button>
+    </div>
     <span class="ft-divider"></span>
     <button class="flow-btn" type="button" id="flow-bookmark" title="Bookmark this view"><span data-lucide="bookmark"></span><span class="btn-label">Bookmark</span></button>
     <a class="flow-btn" href="/docs/flow" target="_blank" rel="noopener" title="Flow documentation and tutorial"><span data-lucide="book-open"></span>Docs</a>
@@ -83,6 +88,7 @@
     </aside>
 
     <section class="flow-canvas-col">
+      <div class="flow-block-host" id="flow-block-host" hidden></div>
       <div class="flow-canvas-wrap" id="flow-canvas-wrap" tabindex="0" aria-label="Flow graph canvas">
         <div class="flow-empty" id="flow-empty"><div><b>Build something executable.</b>Add a command entry, connect an event to a reply, then compile real JavaScript.</div></div>
         <div class="flow-world" id="flow-world">

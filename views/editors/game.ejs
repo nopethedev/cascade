@@ -1,5 +1,6 @@
 <%- include('../partials/head', { title: file.filename, appMode: true, app: kind.id, shellClass: 'shell shell-game' }) %>
 <link rel="stylesheet" href="/public/game/game.css" />
+<link rel="stylesheet" href="/public/blocks/blocks.css" />
 <%- include('../partials/editor-bar', { file, kind }) %>
 
 <div class="game-studio" id="game-studio">
@@ -175,6 +176,10 @@
           <button class="gs-tab" type="button" data-tab="profiler" role="tab">Profiler</button>
           <span class="gs-spacer"></span>
           <span class="gs-graph-tools" id="g-graph-tools">
+            <div class="blk-switch" role="group" aria-label="Coding mode">
+              <button type="button" id="g-mode-nodes" class="on" title="Visual node graph">Nodes</button>
+              <button type="button" id="g-mode-blocks" title="Block coding editor">Blocks</button>
+            </div>
             <select class="gs-select" id="g-script-select" aria-label="Active script"></select>
             <button class="gs-mini" type="button" id="g-add-node"><span data-lucide="plus"></span>Node</button>
             <button class="gs-mini" type="button" id="g-delete-node">Delete node</button>
@@ -190,6 +195,7 @@
             <svg class="gs-graph-edges" id="g-graph-edges" aria-hidden="true"></svg>
             <div class="gs-graph-nodes" id="g-graph-nodes"></div>
             <div class="gs-graph-empty" id="g-graph-empty"><b>No script selected.</b><span>Create a visual script, then add lifecycle and gameplay nodes.</span></div>
+            <div class="blk-host gs-block-host" id="g-block-host" hidden></div>
           </div>
         </div>
         <div class="gs-tab-body" id="g-tab-code">

@@ -6,6 +6,8 @@ import {
   gid, COMPONENT_DEFS, defaultInputMap,
 } from '/public/game/schema.mjs';
 import { GAME_NODE_DEFS, GAME_NODE_CATEGORIES, gameNodeDef, defaultNodeConfig } from '/public/game/nodes.mjs';
+import { createBlockEditor } from '/public/blocks/editor.js';
+import { graphFromBlocks } from '/public/blocks/model.mjs';
 
 const DOC = window.__DOC__ || {};
 document.body.classList.add('game-body');
@@ -39,6 +41,8 @@ let inspectorMode = 'object';
 let lastBuild = null;
 let history = [];
 let future = [];
+let graphMode = 'nodes';
+let blockEditor = null;
 let historyLock = false;
 let toastTimer = null;
 let playing = false;
@@ -76,6 +80,55 @@ const activeScene = scene;
 const findEntity = (id) => scene()?.entities.find((item) => item.id === id) || null;
 const selectedEntity = () => findEntity(selectedId);
 const activeScript = () => project.scripts.find((item) => item.id === selectedScriptId) || null;
+
+function ensureGameBlockEditor() {
+  if (blockEditor) return blockEditor;
+  const host = $('g-block-host');
+  if (!host) return null;
+  blockEditor = createBlockEditor({
+    host,
+    profile: 'game',
+    getDefs: () => GAME_NODE_DEFS,
+    getDef: gameNodeDef,
+    newId: () => gid('n'),
+    readOnly: !editable,
+    onBeforeEdit: () => pushHistory(),
+    onApply: ({ stacks, removed }) => {
+      const script = activeScript();
+      if (!script || script.type !== 'visual') return;
+      script.graph = graphFromBlocks(stacks, script, { getDef: gameNodeDef, profile: 'game', removed });
+      changed({ rebuild: false, inspector: false, history: false });
+    },
+    onStatus: (text) => {
+      const el = $('g-block-status');
+      if (el) el.textContent = text;
+    },
+    onUndo: () => undo(),
+    onRedo: () => redo(),
+  });
+  return blockEditor;
+}
+
+function setGraphMode(mode) {
+  const script = activeScript();
+  if (mode === 'blocks' && (!script || script.type !== 'visual')) {
+    toast('Blocks are available for visual scripts. Convert this code script to visual first.', true);
+    return;
+  }
+  graphMode = mode;
+  $('g-mode-nodes')?.classList.toggle('on', mode === 'nodes');
+  $('g-mode-blocks')?.classList.toggle('on', mode === 'blocks');
+  const host = $('g-block-host');
+  if (host) host.hidden = mode !== 'blocks';
+  $('g-graph-wrap')?.classList.toggle('blocks-mode', mode === 'blocks');
+  if (mode === 'blocks') {
+    ensureGameBlockEditor()?.load(script, { force: true });
+    host?.querySelector('.blk-canvas')?.focus?.();
+  } else {
+    blockEditor?.commit();
+    renderGraph();
+  }
+}
 const activeAsset = () => project.assets.find((item) => item.id === selectedAssetId) || null;
 
 function toast(message, bad = false) {
@@ -131,6 +184,7 @@ function undo() {
   project = normalizeProject(JSON.parse(history.pop()));
   selectedId = selectedEntity() ? selectedId : null;
   renderAll();
+  if (graphMode === 'blocks') blockEditor?.load(activeScript(), { force: true });
   scheduleSave();
   toast('Undo');
 }
@@ -140,6 +194,7 @@ function redo() {
   history.push(JSON.stringify(project));
   project = normalizeProject(JSON.parse(future.pop()));
   renderAll();
+  if (graphMode === 'blocks') blockEditor?.load(activeScript(), { force: true });
   scheduleSave();
   toast('Redo');
 }
@@ -158,6 +213,7 @@ function selectScript(id) {
   selectedNodeId = null;
   renderScripts();
   renderGraph();
+  if (graphMode === 'blocks') blockEditor?.load(activeScript(), { force: true });
   renderCode();
   const script = activeScript();
   if (script?.type === 'code') setTab('code');
@@ -170,6 +226,7 @@ function setTab(tab) {
   document.querySelectorAll('.gs-tab').forEach((button) => button.classList.toggle('on', button.dataset.tab === tab));
   document.querySelectorAll('.gs-tab-body').forEach((body) => body.classList.toggle('on', body.id === `g-tab-${tab}`));
   $('g-graph-tools').style.display = tab === 'graph' ? 'inline-flex' : 'none';
+  if (tab === 'graph' && graphMode === 'blocks') ensureGameBlockEditor()?.load(activeScript());
   if (tab === 'code') renderCode();
   if (tab === 'console') setTimeout(() => { const el = $('g-console'); if (el) el.scrollTop = el.scrollHeight; }, 0);
 }
@@ -1088,6 +1145,8 @@ function musiclessScene() {
 
 $('g-hierarchy-search')?.addEventListener('input', renderHierarchy);
 $('g-script-select')?.addEventListener('change', (event) => selectScript(event.target.value));
+$('g-mode-nodes')?.addEventListener('click', () => setGraphMode('nodes'));
+$('g-mode-blocks')?.addEventListener('click', () => setGraphMode('blocks'));
 
 /* ---------------- 3D viewport ---------------- */
 
@@ -1865,7 +1924,7 @@ function renderGraph() {
     const def = gameNodeDef(node.type) || { title: node.type, inputs: [], outputs: [], color: '#334155', category: 'unknown' };
     const inputPins = (def.inputs || []).map((pin) => `<div class="gs-pin ${pin.kind === 'exec' ? 'exec' : ''}" data-node="${esc(node.id)}" data-pin="${esc(pin.id)}" data-dir="in"><i></i><span>${esc(pin.label || pin.id)}</span></div>`).join('');
     const outputPins = (def.outputs || []).map((pin) => `<div class="gs-pin ${pin.kind === 'exec' ? 'exec' : ''}" data-node="${esc(node.id)}" data-pin="${esc(pin.id)}" data-dir="out"><span>${esc(pin.label || pin.id)}</span><i></i></div>`).join('');
-    const configText = Object.entries(node.config || {}).filter(([, value]) => value !== '' && value !== null && value !== undefined).slice(0, 3).map(([key, value]) => `${key}: ${typeof value === 'object' ? JSON.stringify(value).slice(0, 20) : String(value).slice(0, 24)}`).join(' · ');
+    const configText = Object.entries(node.config || {}).filter(([key, value]) => !key.startsWith('__') && value !== '' && value !== null && value !== undefined).slice(0, 3).map(([key, value]) => `${key}: ${typeof value === 'object' ? JSON.stringify(value).slice(0, 20) : String(value).slice(0, 24)}`).join(' · ');
     return `<div class="gs-node${selectedNodeId === node.id ? ' sel' : ''}" data-node-id="${esc(node.id)}" style="left:${num(node.x, 40)}px;top:${num(node.y, 40)}px;--node-color:${esc(def.color || '#334155')}">
       <div class="gs-node-head" data-node-drag="${esc(node.id)}"><span>${esc(def.title || node.type)}</span><span class="gs-node-cat">${esc(def.category || '')}</span></div>
       <div class="gs-node-body"><div class="gs-node-pins">${inputPins}</div><div class="gs-node-pins out">${outputPins}</div></div>

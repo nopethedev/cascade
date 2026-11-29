@@ -18,6 +18,7 @@
   <a href="#objects">Objects &amp; components</a>
   <a href="#assets">Assets &amp; models</a>
   <a href="#graph">Visual scripting</a>
+  <a href="#blocks">Blocks view</a>
   <a href="#values">Typed values</a>
   <a href="#code">JavaScript &amp; Lua scripts</a>
   <a href="#play">Playtesting</a>
@@ -100,6 +101,19 @@
       <li>Connect by clicking an output pin and then an input pin (or drag between them). Click a connection line to delete it. Dropping on a node body picks its nearest compatible input.</li>
     </ul>
     <p>Open the Inspector with a node selected to see its configuration and every input. The Problems tab reports type mismatches and missing entry nodes before you play.</p>
+  </div>
+</section>
+
+<section class="panel" id="blocks">
+  <div class="panel-head"><div class="panel-title">Blocks view</div></div>
+  <div class="panel-body doc">
+    <p>Use the <strong>Nodes / Blocks</strong> switch above the visual script to edit the same program as blocks. Switching converts the graph into stacks and back without losing triggers, branch bodies, loops, typed inputs or object references.</p>
+    <ul>
+      <li>Hats start a script, statement blocks chain downward, and reporter blocks (positions, input values, math) plug into value sockets.</li>
+      <li>Drag blocks from the searchable library, or click one to add it to the active hat stack. Drop onto a socket to connect a value, drop between blocks to insert, and use the trash or <kbd>Delete</kbd> to remove.</li>
+      <li>Presets add <strong>250 tuned game blocks</strong> — movement speeds, jumps, knockback, gravity, camera shakes, animation, audio, UI and 3D helpers — that run through the existing visual-script operations.</li>
+      <li>Blocks are available for visual scripts. Converting a code script to visual first keeps the block and node views in sync.</li>
+    </ul>
   </div>
 </section>
 

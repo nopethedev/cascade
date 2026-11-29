@@ -1,6 +1,7 @@
 /* Game Studio visual-script node registry. Kept separate from Cascade Flow's
    Discord node catalog so Discord operations can never leak into games. */
 import { GAME3D_NODE_DEFS } from './nodes3d.mjs';
+import { buildGameExtraNodes } from './blocks-extra.mjs';
 
 const exec = (id = 'exec', label = '') => ({ id, label, kind: 'exec' });
 const out = (id = 'next', label = '') => ({ id, label, kind: 'exec' });
@@ -368,6 +369,7 @@ export const GAME_NODE_DEFS = [
 ];
 
 GAME_NODE_DEFS.push(...GAME3D_NODE_DEFS);
+GAME_NODE_DEFS.push(...buildGameExtraNodes(GAME_NODE_DEFS));
 export const GAME_NODE_BY_TYPE = new Map(GAME_NODE_DEFS.map((def) => [def.type, def]));
 export const GAME_NODE_CATEGORIES = [...new Set(GAME_NODE_DEFS.map((def) => def.category))];
 

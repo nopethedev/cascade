@@ -1010,8 +1010,13 @@
     }
 
     async executeNode(node, ctx) {
-      const type = node.type;
-      const cfg = node.config || {};
+      let type = node.type;
+      let cfg = node.config || {};
+      if (cfg.__base) {
+        node = { ...node, type: cfg.__base, config: { ...(cfg.__config || {}), ...cfg } };
+        type = node.type;
+        cfg = node.config;
+      }
       const value = (pinId, fallback) => this.readPin(node, pinId, ctx, fallback);
       const target = () => this.entityByIdOrName(value('entity', cfg.entityId)) || this.selfEntity(ctx);
       switch (type) {
@@ -1206,7 +1211,11 @@
     evalOutput(node, pinId, ctx) {
       const key = `${node.id}:${pinId}`;
       if (ctx.cache.has(key)) return ctx.cache.get(key);
-      const cfg = node.config || {};
+      let cfg = node.config || {};
+      if (cfg.__base) {
+        node = { ...node, type: cfg.__base, config: { ...(cfg.__config || {}), ...cfg } };
+        cfg = node.config;
+      }
       let result;
       switch (node.type) {
         case 'input.axis': result = this.input.axis(cfg.action || 'horizontal'); break;

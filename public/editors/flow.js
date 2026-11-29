@@ -4,6 +4,8 @@
 import { NODE_LIBRARY, NODE_BY_TYPE, NODE_CATEGORIES, COMMAND_TYPES, EVENTS } from '/public/flow/nodes.mjs';
 import { normalizeFlow, blankScript, flowId, SCRIPT_TYPES } from '/public/flow/schema.mjs';
 import { scanFlowSecrets, redactFlowSecrets } from '/public/flow/secrets.mjs';
+import { createBlockEditor } from '/public/blocks/editor.js';
+import { graphFromBlocks } from '/public/blocks/model.mjs';
 
 const $ = (id) => document.getElementById(id);
 const DOC = window.__DOC__ || {};
@@ -32,6 +34,8 @@ let compileState = null;
 let dirty = false;
 let history = [];
 let future = [];
+let viewMode = 'nodes';
+let blockEditor = null;
 let clipboard = null;
 let simLast = null;
 let toastTimer = null;
@@ -80,6 +84,7 @@ function rebuildCustomDefs() {
 }
 rebuildCustomDefs();
 const defOf = (node) => (node ? customDefs.get(node.type) || NODE_BY_TYPE.get(node.type) : null);
+const blockDef = (type) => customDefs.get(type) || NODE_BY_TYPE.get(type) || null;
 const NODE_ICONS = {
   Events: 'zap', Commands: 'terminal', Messages: 'message-square', Components: 'mouse-pointer',
   Guild: 'users', Logic: 'git-branch', Data: 'database', Database: 'database', AI: 'sparkles',
@@ -141,6 +146,7 @@ function restoreSnapshot(raw) {
   selectedNodeId = null;
   selectedEdgeId = null;
   renderAll();
+  if (viewMode === 'blocks') blockEditor?.load(activeScript(), { force: true });
   markDirty();
 }
 
@@ -168,6 +174,60 @@ function commit({ structural = true } = {}) {
   renderEdges();
   renderMinimap();
   markDirty();
+}
+
+function ensureBlockEditor() {
+  if (blockEditor) return blockEditor;
+  const host = $('flow-block-host');
+  if (!host) return null;
+  blockEditor = createBlockEditor({
+    host,
+    profile: 'flow',
+    getDefs: () => [...NODE_LIBRARY, ...customDefs.values()],
+    getDef: blockDef,
+    newId: () => flowId('n'),
+    readOnly: READONLY,
+    onBeforeEdit: () => snapshot(),
+    onApply: ({ stacks, removed }) => {
+      const script = activeScript();
+      if (!script) return;
+      script.graph = graphFromBlocks(stacks, script, { getDef: blockDef, profile: 'flow', removed });
+      commit();
+    },
+    onStatus: (text) => {
+      const el = $('flow-status-text');
+      if (el) el.textContent = text;
+    },
+    onUndo: () => undo(),
+    onRedo: () => redo(),
+  });
+  return blockEditor;
+}
+
+function setViewMode(mode) {
+  if (!['nodes', 'blocks'].includes(mode)) return;
+  if (mode === 'blocks' && !activeScript()) {
+    toast('Add a script before using blocks.', true);
+    return;
+  }
+  viewMode = mode;
+  const column = document.querySelector('.flow-canvas-col');
+  column?.classList.toggle('blocks-mode', mode === 'blocks');
+  $('flow-mode-nodes')?.classList.toggle('on', mode === 'nodes');
+  $('flow-mode-blocks')?.classList.toggle('on', mode === 'blocks');
+  const host = $('flow-block-host');
+  if (host) host.hidden = mode !== 'blocks';
+  if (mode === 'blocks') {
+    const editor = ensureBlockEditor();
+    editor?.load(activeScript(), { force: true });
+    host?.querySelector('.blk-canvas')?.focus?.();
+    const text = $('flow-status-text');
+    if (text) text.textContent = 'Block mode — the same graph, as stacks.';
+  } else {
+    blockEditor?.commit();
+    renderAll();
+    applyView();
+  }
 }
 
 function applyView() {
@@ -922,7 +982,7 @@ function renderInspector() {
       fiBody.innerHTML = `<div class="fi-node-title"><span class="fn-ico" style="background:${safeColor(def.color)}22;color:${safeColor(def.color)}">${nodeIcon(def)}</span><div><b>${esc(def.title)}</b><small>${esc(def.category)} · ${esc(node.id)}</small></div></div>
         <p class="fi-desc">${esc(def.description || 'No description for this node.')}</p>
         ${inputFields ? `<div class="fi-section"><b>Inputs</b>${inputFields}</div>` : ''}
-        <div class="fi-section"><b>Configuration</b>${(def.fields || []).map((f) => fieldHtml(f, node.config?.[f.key], 'node', node.id)).join('') || '<div class="fi-empty">This node has no configurable fields.</div>'}</div>
+        <div class="fi-section"><b>Configuration</b>${(def.fields || []).filter((f) => !f.hidden).map((f) => fieldHtml(f, node.config?.[f.key], 'node', node.id)).join('') || '<div class="fi-empty">This node has no configurable fields.</div>'}</div>
         <div class="fi-actions"><button class="flow-btn mini" type="button" id="fi-duplicate">Duplicate</button><button class="flow-btn mini" type="button" id="fi-disconnect">Disconnect</button><button class="flow-btn mini" type="button" id="fi-delete" style="color:#fb7185">Delete</button></div>`;
       $('fi-delete')?.addEventListener('click', deleteSelectedNode);
       $('fi-duplicate')?.addEventListener('click', duplicateSelectedNode);
@@ -1829,6 +1889,11 @@ function bindToolbar() {
   });
   document.addEventListener('keydown', (e) => {
     const typing = e.target.matches('input, textarea, select');
+    if (viewMode === 'blocks' && e.target.closest?.('#flow-block-host')) {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); ws?.saveNow?.(true); }
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); compile(false); }
+      return;
+    }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); ws?.saveNow?.(true); return; }
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); compile(false); return; }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
@@ -1926,6 +1991,7 @@ function renderAll() {
   renderNodes();
   renderInspector();
   renderMinimap();
+  if (viewMode === 'blocks' && !blockEditor?.busy) blockEditor?.load(activeScript());
   const shell = $('flow-shell');
   if (selectedNodeId) shell?.classList.add('has-inspector');
 }
@@ -1975,6 +2041,9 @@ window.addEventListener('error', (event) => {
   el.textContent = `Flow error: ${event.message}`;
   host.append(el);
 });
+
+$('flow-mode-nodes')?.addEventListener('click', () => setViewMode('nodes'));
+$('flow-mode-blocks')?.addEventListener('click', () => setViewMode('blocks'));
 
 try {
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot, { once: true });

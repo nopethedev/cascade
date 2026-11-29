@@ -17,6 +17,7 @@
   <a href="#tour">Editor tour</a>
   <a href="#scripts">Scripts</a>
   <a href="#connect">Connecting nodes</a>
+  <a href="#blocks">Blocks view</a>
   <a href="#values">Typed values</a>
   <a href="#menus">Right-click menus</a>
   <a href="#compile">Compile &amp; simulate</a>
@@ -85,6 +86,19 @@
       <li>Click a wire to inspect it, or right-click it for delete/select actions. <kbd>Delete</kbd> removes the selected wire or node.</li>
     </ul>
     <p>Exec only connects to exec; data types must match, or one side must be <span class="code">any</span>/<span class="code">json</span>. Numbers and strings can be connected directly; other mismatches need a Convert Type node. The toast tells you exactly why a connection was refused.</p>
+  </div>
+</section>
+
+<section class="panel" id="blocks">
+  <div class="panel-head"><div class="panel-title">Blocks view</div></div>
+  <div class="panel-body doc">
+    <p>The <strong>Nodes / Blocks</strong> switch in the toolbar changes how the active script is edited, not what it means. Both views read and write the same graph, so you can toggle at any time and keep nesting, loops, variables and connections.</p>
+    <ul>
+      <li>Blocks are drawn as stacked, snapping pieces with C-shaped bodies for branches and loops, inline fields, and value sockets for expressions.</li>
+      <li>Drag a block from the library onto a stack or slot, or click a library block to append it to the current hat stack. Drag the grip to reorder, the trash or <kbd>Delete</kbd> to remove, and <kbd>Ctrl</kbd>+<kbd>Z</kbd> to undo.</li>
+      <li>The library includes the original Flow set plus <strong>250 Discord action blocks</strong> across channels, threads, members, roles, messages, components, automod, voice and runtime objects. Each maps to a checked discord.js method.</li>
+      <li>Unattached stacks are valid: they are stored as separate graph roots and can be dragged under a hat or event later.</li>
+    </ul>
   </div>
 </section>
 
