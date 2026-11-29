@@ -4,17 +4,17 @@ Persistent progress document. Branch: `flow-overhaul`.
 
 ## Result snapshot
 
-- Registry: **499 definitions**, of which **477 are user-visible** (22 generated
+- Registry: **502 definitions**, of which **480 are user-visible** (22 generated
   duplicates are hidden from pickers but remain resolvable for saved graphs).
-- Core hand-written definitions: **~240**; generated `discord.invoke` blocks: 250.
+- Hand-written definitions: **252**; generated `discord.invoke` blocks: 250.
 - Categories: 27.
 - Automated tests: **134 total, 132 pass, 2 skipped, 0 fail** (`npm test`).
 - Browser QA (Chromium, real server): inventory template (10 nodes) opened,
   alias search, library docs, compile, multi-select + align, snap toggle,
   docs/variables inspectors, stepped simulation, graph search — **no page or
   console errors**.
-- Large-graph compile benchmark (this machine): 100 / 500 / 1000 nodes all under
-  the 10s ceiling enforced by `test/flow-quality.test.mjs` (typically < 1s).
+- Large-graph compile benchmark (this machine): 100 / 500 / 1000 nodes compile in roughly
+  23ms / 42ms / 94ms (10s ceiling enforced by `test/flow-quality.test.mjs`).
 
 ## Audit findings (baseline)
 
