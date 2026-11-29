@@ -19,6 +19,11 @@
   <a href="#connect">Connecting nodes</a>
   <a href="#blocks">Blocks view</a>
   <a href="#values">Typed values</a>
+  <a href="#properties">Property access</a>
+  <a href="#variables">Variables</a>
+  <a href="#functions">Functions</a>
+  <a href="#nodocs">Node docs</a>
+  <a href="#debug">Debugging</a>
   <a href="#menus">Right-click menus</a>
   <a href="#compile">Compile &amp; simulate</a>
   <a href="#secrets">Secrets &amp; safety</a>
@@ -53,9 +58,9 @@
       <tr><th>Area</th><th>What it does</th></tr>
       <tr><td>Project explorer</td><td>Scripts and folders, filtering, enable/disable toggles and right-click actions (rename, duplicate, delete).</td></tr>
       <tr><td>Canvas</td><td>Pan by dragging empty space (or middle-drag), zoom with the wheel, fit with <kbd>F</kbd>. The minimap shows the graph and viewport.</td></tr>
-      <tr><td>Inspector</td><td><strong>Node</strong> (typed inputs, configuration, connections), <strong>Script</strong> (command/event metadata, exports, imports) and <strong>Project</strong> (intents, prefix, database, Lavalink, custom nodes).</td></tr>
+      <tr><td>Inspector</td><td><strong>Node</strong> (typed inputs, configuration, connections, previews), <strong>Script</strong> (metadata, parameters, exports, imports), <strong>Variables</strong> (every variable reference and its last simulated value), <strong>Docs</strong> (searchable registry documentation) and <strong>Project</strong> (intents, prefix, database, Lavalink, custom nodes).</td></tr>
       <tr><td>Bottom panel</td><td>Generated JavaScript, Problems, Console, and Inspector (variables/trace from the last simulation).</td></tr>
-      <tr><td>Toolbar</td><td>Add node (<kbd>A</kbd>), Compile, Test, undo/redo, fit, auto layout, bookmark, status and Export.</td></tr>
+      <tr><td>Toolbar</td><td>Add node (<kbd>A</kbd>), Compile, Test, undo/redo, fit, auto layout, find in graph (<kbd>Ctrl</kbd>+<kbd>F</kbd>), node docs, bookmark, status and Export. Flow tabs above the canvas switch between open scripts.</td></tr>
     </table>
     <p>On narrow screens the explorer and inspector become slide-over panels; the project button (☰) and Inspector tab open them.</p>
   </div>
@@ -68,6 +73,7 @@
       <li><strong>Command</strong> — a slash, prefix, user or message command. Set the name, description, type, options (Discord JSON), guild/DM restrictions, cooldown and default permissions in the Script tab.</li>
       <li><strong>Event</strong> — runs on a gateway event (messageCreate, guildMemberAdd, interactionCreate, …). Pick the event key in the Script tab.</li>
       <li><strong>Module</strong> — reusable variables/functions imported by other scripts. Exports are comma-separated lists.</li>
+      <li><strong>Function</strong> — a reusable, typed subgraph. Parameters become output pins on Function Entry; Return sends a value back. Call it from any script with Call Function, which shows the same typed parameter pins.</li>
       <li><strong>Main</strong> — runs once after the client is ready, for presence, timers, webhooks and shared setup.</li>
     </ul>
     <p>Every script has its own graph and entry node. Disable a script without deleting it with the ✓ toggle in the explorer.</p>
@@ -85,7 +91,8 @@
       <li>An input accepts one connection. Connecting a second edge replaces the old one; execution outputs can fan out to many inputs.</li>
       <li>Click a wire to inspect it, or right-click it for delete/select actions. <kbd>Delete</kbd> removes the selected wire or node.</li>
     </ul>
-    <p>Exec only connects to exec; data types must match, or one side must be <span class="code">any</span>/<span class="code">json</span>. Numbers and strings can be connected directly; other mismatches need a Convert Type node. The toast tells you exactly why a connection was refused.</p>
+    <p>Exec only connects to exec; data types must match, or one side must be <span class="code">any</span>. JSON, object and array inputs are containers and accept any payload. Numbers and strings can be connected directly; the toast explains any other mismatch and suggests a Convert Type node. Dropping a wire on empty canvas opens the node search filtered to nodes that can accept that pin, then connects the chosen node automatically.</p>
+    <p>Multiple execution wires from one output run sequentially; use <strong>Parallel</strong> for concurrent branches and <strong>Sequence</strong> to make ordering explicit. Multiple execution wires into one action are allowed and act as a merge.</p>
   </div>
 </section>
 
@@ -115,6 +122,70 @@
       <li>The compiler and runtime use the connected value first, then the typed value, then the pin default.</li>
     </ul>
     <p>Configuration fields (separate from pins) live under <strong>Configuration</strong> and are always editable. If a pin mirrors a configuration field, the Inspector points you there instead of duplicating the control.</p>
+  </div>
+</section>
+
+<section class="panel" id="properties">
+  <div class="panel-head"><div class="panel-title">Universal property access</div></div>
+  <div class="panel-body doc">
+    <p><strong>Get Property (Universal)</strong> reads any nested value from any object, so you never need a dedicated getter for every Discord field.</p>
+    <ul>
+      <li>Paths support dots, brackets, optional chaining and dynamic segments: <span class="code">author.username</span>, <span class="code">user?.profile?.name</span>, <span class="code">items[0].value</span>, <span class="code">items[{index}].value</span>.</li>
+      <li>Outputs distinguish <em>found</em>, <em>null</em>, <em>undefined</em> and the runtime <em>type</em>; a fallback replaces missing values.</li>
+      <li>Add paths to <strong>Also extract</strong> to destructure several properties into one object.</li>
+      <li>The Inspector offers property suggestions based on the connected object type, and dedicated nodes still exist for common reads.</li>
+    </ul>
+  </div>
+</section>
+
+<section class="panel" id="variables">
+  <div class="panel-head"><div class="panel-title">Variables and scopes</div></div>
+  <div class="panel-body doc">
+    <p>Get, Set, Declare, Delete, Increment and Decrement Variable share one scope selector:</p>
+    <table class="table">
+      <tr><th>Scope</th><th>Lifetime and isolation</th></tr>
+      <tr><td><span class="code">flow</span></td><td>One graph invocation. Every command/event run starts empty.</td></tr>
+      <tr><td><span class="code">event</span></td><td>Shared by scripts handling the same event emission.</td></tr>
+      <tr><td><span class="code">global</span></td><td>Process-wide for as long as the bot stays online.</td></tr>
+      <tr><td><span class="code">persistent</span></td><td>Stored in the configured database (JSON, SQLite or MongoDB).</td></tr>
+      <tr><td><span class="code">user</span></td><td>Persistent, keyed by the user who triggered the event.</td></tr>
+      <tr><td><span class="code">guild</span></td><td>Persistent, keyed by the guild (or <span class="code">direct</span> in DMs).</td></tr>
+    </table>
+    <p>The <strong>Variables</strong> inspector tab lists every reference and shows values from the last simulation. Reads of mutable state are never memoised, so loop counters and database values update correctly.</p>
+  </div>
+</section>
+
+<section class="panel" id="functions">
+  <div class="panel-head"><div class="panel-title">Reusable functions</div></div>
+  <div class="panel-body doc">
+    <p>Create a script of type <strong>Function</strong>, give it a name and typed parameters in the Script tab, then build its graph from Function Entry to Return. Call Function nodes resolve by name across every flow and expose parameter pins automatically.</p>
+    <ul>
+      <li>Renaming a function updates every Call Function reference in the project.</li>
+      <li>The Script tab counts references and the <strong>Find</strong> button jumps to the first caller.</li>
+      <li>Functions run asynchronously and receive their own flow/event scopes; caller context (client, guild, channel, user) is available.</li>
+      <li>Compile errors name the missing parameter or function so a rename cannot break silently.</li>
+    </ul>
+  </div>
+</section>
+
+<section class="panel" id="nodocs">
+  <div class="panel-head"><div class="panel-title">Documentation inside the editor</div></div>
+  <div class="panel-body doc">
+    <p>Documentation is generated from the same registry object the compiler uses. Open the <strong>Docs</strong> inspector tab to search every node; the node library preview shows the same information on hover.</p>
+    <p>Each entry lists the description, typed inputs/outputs, configuration fields, required permissions or intents, examples and known error conditions. If the registry and compiler ever disagree, the compiler rejects the node with a missing-operation error instead of generating a broken bot.</p>
+  </div>
+</section>
+
+<section class="panel" id="debug">
+  <div class="panel-head"><div class="panel-title">Debugging and large graphs</div></div>
+  <div class="panel-body doc">
+    <ul>
+      <li><strong>Test</strong> runs the selected script with a mock payload, traces routing, shows every reply and stops at Breakpoint nodes.</li>
+      <li>Node-linked Problems, Console output and the Variables inspector make failures readable without reading generated code.</li>
+      <li><strong>Find in graph</strong> (<kbd>Ctrl</kbd>+<kbd>F</kbd>) searches node titles, types and configuration and centres each match.</li>
+      <li>Graphs above 120 nodes render only the visible region while panning and re-render after the view settles; edges to hidden nodes are omitted until they scroll in.</li>
+      <li><strong>Snap</strong> aligns drags to a 20px grid. Select two or more nodes for align/distribute tools; shift-drag empty canvas for box selection.</li>
+    </ul>
   </div>
 </section>
 
@@ -232,8 +303,12 @@ npm start</pre>
       <tr><td><kbd>Ctrl</kbd>+<kbd>Enter</kbd></td><td>Compile</td></tr>
       <tr><td><kbd>Ctrl</kbd>+<kbd>S</kbd></td><td>Save now</td></tr>
       <tr><td><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd></td><td>Undo / redo</td></tr>
-      <tr><td><kbd>Ctrl</kbd>+<kbd>C</kbd> / <kbd>V</kbd> / <kbd>D</kbd></td><td>Copy / paste / duplicate node</td></tr>
-      <tr><td><kbd>Delete</kbd></td><td>Delete the selected node or wire</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>A</kbd></td><td>Select every node in the flow</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>C</kbd> / <kbd>X</kbd> / <kbd>V</kbd> / <kbd>D</kbd></td><td>Copy / cut / paste / duplicate the selection (internal wires included)</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>F</kbd></td><td>Find a node in the current flow</td></tr>
+      <tr><td><kbd>Shift</kbd>+drag</td><td>Box-select nodes on empty canvas</td></tr>
+      <tr><td>Arrow keys / <kbd>Shift</kbd>+Arrow</td><td>Nudge the selection by 1px / 20px</td></tr>
+      <tr><td><kbd>Delete</kbd></td><td>Delete the selected nodes or wire</td></tr>
       <tr><td><kbd>Esc</kbd></td><td>Cancel a pending connection or close a context menu</td></tr>
     </table>
   </div>

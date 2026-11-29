@@ -657,11 +657,9 @@ export function createFlowRuntime({ client, project = {}, deps = {} }) {
     for (const [key, value] of Object.entries(obj(args))) {
       if (key.startsWith('param:')) callArgs[key.slice(6)] = value;
     }
-    try {
-      return { result: await fn(callArgs, ctx) };
-    } catch (error) {
-      return { result: null, error };
-    }
+    // Errors propagate to Try/Catch, Retry and the compiled event wrapper.
+    return { result: await fn(callArgs, ctx) };
+
   }
 
   async function op(ctx, name, rawArgs = {}) {

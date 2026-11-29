@@ -143,7 +143,7 @@ test('the Flow compiler emits a validated discord.invoke call for a new block', 
 test('both palettes expose the new categories', () => {
   const flow = paletteGroups(NODE_LIBRARY, 'flow');
   const flowCount = flow.reduce((sum, group) => sum + group.items.length, 0);
-  assert.equal(flowCount, NODE_LIBRARY.length);
+  assert.equal(flowCount, NODE_LIBRARY.filter((def) => !def.hidden).length);
   assert.ok(flow.some((group) => group.category === 'Members'));
   assert.ok(flow.some((group) => group.category === 'Automod'));
   const game = paletteGroups(GAME_NODE_DEFS, 'game');

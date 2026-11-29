@@ -184,6 +184,17 @@ export const FLOW_CORE_NODES = [
   entry('event-scheduled', 'Scheduled Event Update', 'Events', [
     pin('event', 'Scheduled event', 'any'), pin('guild', 'Guild', 'Guild'), pin('action', 'Action', 'string'),
   ], 'Runs when a guild scheduled event is created, updated or deleted.', ENTRY_EVENT_DOCS['event-scheduled']),
+  entry('event-track-start', 'Music Track Started', 'Music', [
+    pin('player', 'Player', 'any'), pin('track', 'Track', 'object'), pin('title', 'Title', 'string'),
+    pin('author', 'Author', 'string'), pin('guildId', 'Guild id', 'string'),
+  ], 'Runs when Lavalink starts a track. Requires a connected Lavalink node.', { aliases: ['track start', 'now playing', 'song started'] }),
+  entry('event-track-end', 'Music Track Ended', 'Music', [
+    pin('player', 'Player', 'any'), pin('track', 'Track', 'object'), pin('reason', 'Reason', 'string'),
+    pin('guildId', 'Guild id', 'string'),
+  ], 'Runs when a Lavalink track ends, is skipped or fails.', { aliases: ['track end', 'song ended', 'queue next'] }),
+  entry('event-player-error', 'Music Player Error', 'Music', [
+    pin('node', 'Lavalink node', 'any'), pin('error', 'Error', 'Error'), pin('player', 'Player', 'any'),
+  ], 'Runs when the Lavalink manager reports an error.', { aliases: ['lavalink error', 'music error'] }),
 
   /* -------------------------------------------------------------- messages */
   action('message-attachment', 'Send Attachment', 'Messages', 'discord.message.attachment', [
@@ -484,7 +495,7 @@ export const FLOW_CORE_NODES = [
     select('operation', 'Operation', [
       'concat', 'template', 'split', 'join', 'replace', 'replaceAll', 'contains', 'startsWith', 'endsWith',
       'trim', 'uppercase', 'lowercase', 'substring', 'length', 'regexMatch', 'regexReplace', 'toString',
-      'padStart', 'padEnd', 'repeat', 'charAt',
+      'padStart', 'padEnd', 'repeat', 'charAt', 'urlEncode', 'urlDecode',
     ], 'uppercase'),
     f('input', 'Input', 'textarea', { rows: 2 }), f('a', 'Find / separator', 'text'), f('b', 'Replace / join with', 'text'),
     f('flags', 'Regex flags', 'text', { default: 'g' }), f('amount', 'Number (pad/repeat/charAt)', 'number', { default: 0 }),

@@ -73,6 +73,20 @@ test('script identifiers stay unique even when sanitized names collide', () => {
   assert.equal(names.length, 2);
 });
 
+test('Lavalink event scripts compile to manager listeners', () => {
+  const flow = blankFlow('Music events');
+  const script = blankScript(flowId('s'), 'Now playing', 'event');
+  script.event = 'trackStart';
+  script.graph.nodes = [{ id: 'n_track_entry', type: 'event-track-start', x: 0, y: 0, config: {} }];
+  const log = node('log', 200, 0, { message: 'started' });
+  script.graph.nodes.push(log);
+  script.graph.edges.push({ id: 'w_track', from: { node: 'n_track_entry', pin: 'next' }, to: { node: log.id, pin: 'exec' }, kind: 'exec' });
+  flow.scripts = [script];
+  const result = compileFlow(flow);
+  assert.equal(result.ok, true, result.errors.map((error) => error.message).join('; '));
+  assert.match(result.code, /__manager\.on\("trackStart"/);
+});
+
 test('documentation is generated from the same definitions used by the compiler', () => {
   const flow = blankFlow('Docs');
   const main = flow.scripts[0];

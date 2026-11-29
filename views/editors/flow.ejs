@@ -208,9 +208,10 @@
       <div class="fi-field"><label for="test-script">Script</label><select id="test-script"></select><div class="fi-help">The selected script's entry node is used as the start.</div></div>
       <div class="fi-field"><label for="test-json">Mock event / interaction payload</label><textarea id="test-json" spellcheck="false">{&#10;  "user": { "id": "123", "username": "tester" },&#10;  "content": "hello"&#10;}</textarea></div>
     </div>
+    <label class="fi-check" style="margin-top:8px"><input type="checkbox" id="test-step" checked /> Step through and highlight each node</label>
     <div class="fi-note">Simulation checks routing, branches, variable flow, replies and breakpoints. The exported JavaScript is still validated and can be executed with Node.js separately.</div>
   </div>
-  <div class="fd-foot"><button class="flow-btn ghost" type="button" data-close-dialog="flow-test-dialog">Cancel</button><button class="flow-btn primary" type="button" id="test-run">Run simulation</button></div>
+  <div class="fd-foot"><button class="flow-btn ghost" type="button" data-close-dialog="flow-test-dialog">Cancel</button><button class="flow-btn" type="button" id="test-pause" disabled>Pause</button><button class="flow-btn primary" type="button" id="test-run">Run simulation</button></div>
 </dialog>
 
 <div id="flow-toast-host"></div>

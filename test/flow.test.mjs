@@ -564,5 +564,7 @@ test('Flow editor view includes the canvas, library, compiler and export control
     'id="flow-library"', 'id="flow-export"', 'id="flow-test"', 'id="flow-inspector"',
     'id="flow-mobile-project"', 'id="flow-code"', 'id="flow-problems"', 'window.__DOC__',
     'id="flow-mode-nodes"', 'id="flow-mode-blocks"', 'id="flow-block-host"', '/public/blocks/blocks.css',
+    'id="flow-tabs"', 'id="flow-findbar"', 'id="flow-selection-hud"', 'id="library-doc"',
+    'data-fi="docs"', 'data-fi="variables"', 'id="flow-docs"', 'id="flow-find"',
   ]) assert.ok(html.includes(needle), `Flow editor missing ${needle}`);
 });

@@ -59,6 +59,8 @@ let pendingConnection = null;
 let graphSearchMatches = [];
 let graphSearchIndex = 0;
 let viewportFrame = 0;
+let simPaused = false;
+let simResume = null;
 let lastRenderCount = 0;
 const collapsedGroups = new Set();
 
@@ -103,6 +105,12 @@ function setSelection(ids, primary = null) {
   selection = new Set([...ids].filter(Boolean));
   selectedNodeId = primary || [...selection][0] || null;
   if (!selection.size) selectedEdgeId = null;
+  // Collaboration presence: the shared cursor layer shows this text beside the
+  // remote pointer, giving collaborators the same selection context.
+  try {
+    const names = selectedNodes().slice(0, 4).map((node) => defOf(node)?.title || node.type);
+    window.__cascadePresenceSelection = names.length ? names.join(', ') : '';
+  } catch { /* presence is best-effort */ }
 }
 function isSelected(id) { return selection.has(id) || id === selectedNodeId; }
 function selectedNodes() {
@@ -379,7 +387,11 @@ function showScriptMenu(script, x, y) {
     const copy = JSON.parse(JSON.stringify(script));
     copy.id = flowId('s');
     copy.name = `${script.name} copy`;
-    copy.graph.nodes = copy.graph.nodes.map((n) => ({ ...n, id: flowId('n') }));
+    const idMap = new Map();
+    copy.graph.nodes = copy.graph.nodes.map((n) => { const id = flowId('n'); idMap.set(n.id, id); return { ...n, id }; });
+    copy.graph.edges = copy.graph.edges
+      .filter((e) => idMap.has(e.from.node) && idMap.has(e.to.node))
+      .map((e) => ({ ...e, id: flowId('w'), from: { ...e.from, node: idMap.get(e.from.node) }, to: { ...e.to, node: idMap.get(e.to.node) } }));
     content.scripts.push(copy);
     activeScriptId = copy.id;
     setSelection([]);
@@ -1124,6 +1136,55 @@ function multiSelectionHtml() {
     </div></div>`;
 }
 
+function schemaDesignerHtml(node) {
+  const columns = Array.isArray(node.config?.columns) ? node.config.columns : [];
+  const types = ['string', 'number', 'boolean', 'date', 'json'];
+  return `<div class="fi-section"><b>Schema designer</b>
+    <div class="fi-help">Columns are saved to this node. Use Parameterized Query to run the generated DDL, or define matching nodes in your database.</div>
+    <table class="schema-table"><thead><tr><th>Name</th><th>Type</th><th>PK</th><th>Null</th><th></th></tr></thead><tbody>
+    ${columns.map((column, index) => `<tr data-schema-row="${index}">
+      <td><input type="text" data-schema-field="name" data-schema-index="${index}" value="${esc(column.name || '')}" /></td>
+      <td><select data-schema-field="type" data-schema-index="${index}">${types.map((type) => `<option ${String(column.type) === type ? 'selected' : ''}>${type}</option>`).join('')}</select></td>
+      <td><input type="checkbox" data-schema-field="primary" data-schema-index="${index}" ${column.primary ? 'checked' : ''} /></td>
+      <td><input type="checkbox" data-schema-field="nullable" data-schema-index="${index}" ${column.nullable !== false ? 'checked' : ''} /></td>
+      <td><button class="flow-btn mini ghost" type="button" data-schema-remove="${index}" title="Remove column">×</button></td>
+    </tr>`).join('')}
+    </tbody></table>
+    <button class="flow-btn mini" type="button" id="fi-schema-add">Add column</button>
+  </div>`;
+}
+
+function bindSchemaDesigner(node) {
+  const write = () => {
+    const rows = [...fiBody.querySelectorAll('[data-schema-row]')];
+    node.config ||= {};
+    node.config.columns = rows.map((row) => {
+      const index = row.dataset.schemaRow;
+      const value = (field) => row.querySelector(`[data-schema-field="${field}"]`);
+      return {
+        name: value('name')?.value || 'column',
+        type: value('type')?.value || 'string',
+        primary: !!value('primary')?.checked,
+        nullable: !!value('nullable')?.checked,
+      };
+    });
+    markDirty();
+  };
+  fiBody.querySelectorAll('[data-schema-field]').forEach((input) => input.addEventListener('change', write));
+  $('fi-schema-add')?.addEventListener('click', () => {
+    node.config ||= {};
+    node.config.columns = [...(node.config.columns || []), { name: `column${(node.config.columns || []).length + 1}`, type: 'string', primary: false, nullable: true }];
+    renderInspector();
+    markDirty();
+  });
+  fiBody.querySelectorAll('[data-schema-remove]').forEach((btn) => btn.addEventListener('click', () => {
+    node.config ||= {};
+    node.config.columns = (node.config.columns || []).filter((_, index) => index !== Number(btn.dataset.schemaRemove));
+    renderInspector();
+    markDirty();
+  }));
+}
+
 function renderInspector() {
   if (!fiBody) return;
   if (inspectorTab === 'node' && !selectedNodeId && !selectedEdgeId) inspectorTab = 'script';
@@ -1155,6 +1216,7 @@ function renderInspector() {
         ${multiSelectionHtml()}
         ${inputFields ? `<div class="fi-section"><b>Inputs</b>${inputFields}</div>` : ''}
         <div class="fi-section"><b>Configuration</b>${(def.fields || []).filter((f) => !f.hidden).map((f) => fieldHtml(f, node.config?.[f.key], 'node', node.id)).join('') || '<div class="fi-empty">This node has no configurable fields.</div>'}</div>
+        ${def.type === 'db-schema-designer' || def.type === 'db-schema' ? schemaDesignerHtml(node) : ''}
         ${previewHtml(def, node)}
         ${doc.examples?.length ? `<div class="fi-section"><b>Example</b><div class="fi-help">${esc(doc.examples[0])}</div></div>` : ''}
         ${doc.errors?.length ? `<div class="fi-section"><b>Errors</b><div class="fi-help">${doc.errors.map(esc).join('<br>')}</div></div>` : ''}
@@ -1171,6 +1233,7 @@ function renderInspector() {
       });
       const pathInput = fiBody.querySelector('[data-field-key="path"]');
       if (pathInput && suggestions.length) pathInput.setAttribute('list', 'flow-path-suggest');
+      if (def.type === 'db-schema-designer' || def.type === 'db-schema') bindSchemaDesigner(node);
       return;
     }
     setSelection([]);
@@ -1229,6 +1292,7 @@ function renderScriptInspector() {
       ${fieldHtml({ key: 'returns', label: 'Return type', type: 'text' }, s.returns || 'any', 'script', s.id)}
       <div class="fi-help">Function Entry exposes each parameter as an output pin. Use Return to send a value back.</div>
       <div class="fi-chiprow"><span class="fi-chip">${fnRefs.length} reference${fnRefs.length === 1 ? '' : 's'}</span>${fnRefs.length ? '<button class="flow-btn mini" type="button" id="fi-find-refs">Find</button>' : ''}</div>
+      <div class="fi-actions"><button class="flow-btn mini" type="button" id="fi-fn-export">Export function</button><button class="flow-btn mini" type="button" id="fi-fn-import">Import function</button></div>
     </div>` : ''}
     <div class="fi-section"><b>Exports</b>
       ${fieldHtml({ key: 'exports.variables', label: 'Variables (comma separated)', type: 'text' }, (s.exports?.variables || []).join(', '), 'script', s.id)}
@@ -1236,6 +1300,8 @@ function renderScriptInspector() {
       ${fieldHtml({ key: 'imports', label: 'Imported script ids', type: 'text' }, (s.imports || []).join(', '), 'script', s.id)}
     </div>
     <div class="fi-section"><b>Graph</b><div class="fi-chiprow"><span class="fi-chip">${s.graph.nodes.length} nodes</span><span class="fi-chip">${s.graph.edges.length} connections</span><span class="fi-chip">${s.type === 'event' ? 'event entry' : s.type === 'command' ? 'command entry' : s.type === 'function' ? 'function entry' : 'main entry'}</span></div></div>`;
+  $('fi-fn-export')?.addEventListener('click', () => exportFunction(s));
+  $('fi-fn-import')?.addEventListener('click', importFunction);
   $('fi-find-refs')?.addEventListener('click', () => {
     const first = fnRefs[0];
     if (!first) return;
@@ -2006,6 +2072,29 @@ function loopBackMap(script) {
   return map;
 }
 
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function highlightNode(id) {
+  nodesEl.querySelectorAll('.flow-node.executing').forEach((el) => el.classList.remove('executing'));
+  if (!id) return;
+  const el = nodesEl.querySelector(`.flow-node[data-id="${CSS.escape(id)}"]`);
+  if (el) {
+    el.classList.add('executing');
+    el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+}
+
+function renderSimLive(trace, vars) {
+  const traceEl = $('flow-debug-trace');
+  if (traceEl) traceEl.textContent = trace.join('\n');
+  const varsEl = $('flow-debug-vars');
+  if (varsEl) varsEl.textContent = JSON.stringify(vars, null, 2).slice(0, 20000);
+}
+
+async function waitWhilePaused() {
+  while (simPaused) await new Promise((resolve) => { simResume = resolve; });
+}
+
 async function runSimulation() {
   const selectedTestId = $('test-script')?.value;
   if (selectedTestId) activeScriptId = selectedTestId;
@@ -2055,6 +2144,9 @@ async function runSimulation() {
   const trace = [];
   const vars = {};
   const sync = {};
+  simPaused = false;
+  const pauseBtn = $('test-pause');
+  if (pauseBtn) { pauseBtn.disabled = false; pauseBtn.textContent = 'Pause'; }
   const loopBack = loopBackMap(s);
   const entry = findSimEntry(s);
   if (!entry) { addConsole('No entry node found.', 'bad'); toast('No entry node', true); return; }
@@ -2088,7 +2180,13 @@ async function runSimulation() {
       if (!node) break;
       const def = defOf(node);
       if (!def) { trace.push(`? ${pc}`); pc = null; break; }
+      const stepMode = !!$('test-step')?.checked;
+      highlightNode(node.id);
+      if (stepMode) await delay(220);
+      await waitWhilePaused();
+      const nodeStarted = performance.now();
       trace.push(`→ ${def.title}`);
+      renderSimLive(trace, vars);
       if (def.special === 'entry') {
         const out = {};
         for (const pin of def.outputs.filter((p) => p.kind !== 'exec')) out[pin.id] = ctx[pin.id] ?? ctx[pin.id === 'message' ? 'message' : pin.id];
@@ -2155,8 +2253,12 @@ async function runSimulation() {
       }
       vars[node.id] = { ...(evalData(s, node, ctx, vars) || {}), ...(vars[node.id] || {}) };
       pc = s.graph.edges.find((e) => e.from.node === node.id && e.from.pin === 'next')?.to.node || loopBack.get(node.id) ? (s.graph.edges.find((e) => e.from.node === node.id && e.from.pin === 'next')?.to.node || loopBack.get(node.id)) : null;
+      trace[trace.length - 1] = `${trace[trace.length - 1]}  ${(performance.now() - nodeStarted).toFixed(1)}ms`;
+      renderSimLive(trace, vars);
     }
+    highlightNode(null);
     simLast = { trace, vars, replies, paused };
+    if (pauseBtn) { pauseBtn.disabled = true; pauseBtn.textContent = 'Pause'; }
     $('flow-debug-vars').textContent = JSON.stringify(vars, null, 2);
     $('flow-debug-trace').textContent = trace.join('\n') || 'No trace.';
     addConsole(`Simulation finished: ${replies.length} reply${replies.length === 1 ? '' : 's'}${paused ? ' (paused)' : ''}`, paused ? 'warn' : 'ok');
@@ -2350,6 +2452,7 @@ function openGraphSearch() {
 }
 
 function bindToolbar() {
+  $('flow-add-node')?.addEventListener('click', () => openLibrary());
   $('flow-compile')?.addEventListener('click', () => compile(false));
   $('flow-test')?.addEventListener('click', openTest);
   $('flow-undo')?.addEventListener('click', undo);
@@ -2401,6 +2504,12 @@ function bindToolbar() {
   });
   $('library-clear')?.addEventListener('click', () => { libraryQuery = ''; $('library-search').value = ''; renderLibrary(); });
   $('test-run')?.addEventListener('click', runSimulation);
+  $('test-pause')?.addEventListener('click', () => {
+    simPaused = !simPaused;
+    const btn = $('test-pause');
+    if (btn) btn.textContent = simPaused ? 'Resume' : 'Pause';
+    if (!simPaused && simResume) { const resume = simResume; simResume = null; resume(); }
+  });
   $('fe-settings')?.addEventListener('click', () => { inspectorTab = 'project'; setSelection([]); renderInspector(); $('flow-shell')?.classList.add('has-inspector'); });
   document.addEventListener('cascade:menu', (event) => {
     const action = event.detail?.action;
@@ -2523,7 +2632,7 @@ function bindToolbar() {
   wrap?.addEventListener('pointerdown', startPan);
   wrap?.addEventListener('click', (e) => {
     if (suppressCanvasClick) { suppressCanvasClick = false; return; }
-    if (!e.target.closest('.flow-node,.flow-pin,.flow-minimap')) { setSelection([]); selectedEdgeId = null; renderNodes(); renderEdges(); renderInspector(); }
+    if (!e.target.closest('.flow-node,.flow-pin,.flow-minimap,.flow-selection-hud,.flow-canvas-hud,.flow-findbar')) { setSelection([]); selectedEdgeId = null; renderNodes(); renderEdges(); renderInspector(); }
   });
   wrap?.addEventListener('wheel', (e) => {
     e.preventDefault();
@@ -2568,6 +2677,8 @@ function bindToolbar() {
     if (e.key === 'Escape') {
       if (connecting) { cancelConnection(); toast('Connection cancelled'); return; }
       if ($('flow-findbar') && !$('flow-findbar').hidden) { $('flow-findbar').hidden = true; return; }
+      const openDialogEl = document.querySelector('dialog[open]');
+      if (openDialogEl) { openDialogEl.close(); return; }
       document.querySelector('.flow-context-menu')?.remove();
       return;
     }
@@ -2620,6 +2731,54 @@ function addBookmark() {
   content.bookmarks.push({ id: flowId('b'), name: name.slice(0, 60), scriptId: activeScriptId, view: { ...view } });
   markDirty();
   toast('View bookmarked');
+}
+
+function exportFunction(script) {
+  const payload = {
+    kind: 'cascade-flow-function', version: 1,
+    name: script.name, params: script.params || [], returns: script.returns || 'any',
+    graph: script.graph,
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${script.name.replace(/[^\w.-]+/g, '-')}.function.json`;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  toast('Function exported as JSON');
+}
+
+function importFunction() {
+  if (READONLY) return;
+  const raw = prompt('Paste an exported Cascade Flow function JSON');
+  if (!raw) return;
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch { toast('That is not valid JSON', true); return; }
+  if (parsed?.kind !== 'cascade-flow-function' || !parsed.name || !parsed.graph) { toast('Not a Cascade Flow function export', true); return; }
+  if (content.scripts.some((script) => script.type === 'function' && script.name === parsed.name)) { toast(`A function named “${parsed.name}” already exists`, true); return; }
+  snapshot();
+  const script = blankScript(flowId('s'), String(parsed.name).slice(0, 80), 'function');
+  script.params = Array.isArray(parsed.params) ? parsed.params : [];
+  script.returns = String(parsed.returns || 'any');
+  const idMap = new Map();
+  script.graph.nodes = (Array.isArray(parsed.graph.nodes) ? parsed.graph.nodes : []).map((node) => {
+    const id = flowId('n');
+    idMap.set(node.id, id);
+    return { ...node, id, config: node.config && typeof node.config === 'object' ? node.config : {} };
+  });
+  script.graph.edges = (Array.isArray(parsed.graph.edges) ? parsed.graph.edges : [])
+    .filter((edge) => idMap.has(edge.from?.node) && idMap.has(edge.to?.node))
+    .map((edge) => ({ ...edge, id: flowId('w'), from: { ...edge.from, node: idMap.get(edge.from.node) }, to: { ...edge.to, node: idMap.get(edge.to.node) } }));
+  if (!script.graph.nodes.length) script.graph.nodes.push({ id: flowId('e'), type: 'function-entry', x: 60, y: 100, config: {} });
+  content.scripts.push(script);
+  activeScriptId = script.id;
+  setSelection([]);
+  renderAll();
+  markDirty();
+  toast(`Imported function “${script.name}”`);
 }
 
 function newScript() {

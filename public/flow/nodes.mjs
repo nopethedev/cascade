@@ -541,11 +541,20 @@ const BASE_NODES = [
    keeping every saved graph's type name valid. Generated discord.invoke blocks
    stay available but duplicates of a richer core node are hidden from pickers. */
 const CORE_TYPES = new Set(FLOW_CORE_NODES.map((def) => def.type));
-export const NODE_LIBRARY = [
+const COMBINED_NODES = [
   ...BASE_NODES.map((def) => (CORE_TYPES.has(def.type) ? null : def)).filter(Boolean),
   ...FLOW_CORE_NODES,
   ...FLOW_EXTRA_NODES,
 ];
+// Generated discord.invoke blocks stay resolvable for saved graphs, but blocks
+// whose title duplicates a richer core node are hidden from pickers so users
+// are not offered two nodes with the same purpose.
+const CORE_TITLES = new Map(COMBINED_NODES.filter((def) => !def.type.startsWith('dcx-')).map((def) => [def.title.toLowerCase(), def.type]));
+const MISLEADING = new Set(['dcx-client-sticker-pack-id', 'dcx-client-soundboard-sounds']);
+export const NODE_LIBRARY = COMBINED_NODES.map((def) => {
+  const duplicate = def.type.startsWith('dcx-') && CORE_TITLES.has(def.title.toLowerCase());
+  return duplicate || MISLEADING.has(def.type) ? { ...def, hidden: true } : def;
+});
 
 export const NODE_BY_TYPE = new Map(NODE_LIBRARY.map((n) => [n.type, n]));
 export const NODE_CATEGORIES = [...new Set(NODE_LIBRARY.map((n) => n.category))];
@@ -576,6 +585,7 @@ export const EVENTS = {
   inviteCreate: { node: 'event-invite-create', discord: 'InviteCreate', context: 'invite' },
   error: { node: 'event-client-error', discord: 'Error', context: 'error' },
   slashCommand: { node: 'event-command', discord: 'InteractionCreate', context: 'command', filter: 'isChatInputCommand' },
+  prefixCommand: { node: 'event-prefix', discord: 'MessageCreate', context: 'prefix' },
   buttonInteraction: { node: 'event-button', discord: 'InteractionCreate', context: 'component', filter: 'isButton' },
   selectInteraction: { node: 'event-select', discord: 'InteractionCreate', context: 'component', filter: 'isSelectMenu' },
   modalSubmit: { node: 'event-modal', discord: 'InteractionCreate', context: 'modal', filter: 'isModalSubmit' },
@@ -585,6 +595,9 @@ export const EVENTS = {
   scheduledEventCreate: { node: 'event-scheduled', discord: 'GuildScheduledEventCreate', context: 'scheduled' },
   scheduledEventUpdate: { node: 'event-scheduled', discord: 'GuildScheduledEventUpdate', context: 'scheduled' },
   scheduledEventDelete: { node: 'event-scheduled', discord: 'GuildScheduledEventDelete', context: 'scheduled' },
+  trackStart: { node: 'event-track-start', discord: 'trackStart', context: 'trackStart', lavalink: true },
+  trackEnd: { node: 'event-track-end', discord: 'trackEnd', context: 'trackEnd', lavalink: true },
+  playerError: { node: 'event-player-error', discord: 'error', context: 'playerError', lavalink: true, nodeEvent: 'event-player-error' },
 };
 
 export const COMMAND_TYPES = {
@@ -701,11 +714,11 @@ export function docsFor(def, ctx = {}) {
     fields: fieldDocs,
     permissions: def.permissions || [],
     intents: def.intents || [],
-    examples: def.examples || [],
-    errors: def.errors || [],
     aliases: nodeAliases(def),
     deprecated: def.deprecated || '',
     usage,
+    examples: def.examples?.length ? def.examples : [`Add ${def.title} to a flow and connect its inputs, or type inline values in the Inspector.`],
+    errors: def.errors?.length ? def.errors : ['Missing required inputs are reported by the compiler.', 'Runtime failures appear in the Console and the Problems panel.'],
   };
 }
 

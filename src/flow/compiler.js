@@ -938,6 +938,7 @@ function eventContextExpression(scriptEvent) {
     case 'messageCreate': return '{ message: __a[0], author: __a[0]?.author, channel: __a[0]?.channel, guild: __a[0]?.guild, content: __a[0]?.content }';
     case 'interactionCreate': return '{ interaction: __a[0], user: __a[0]?.user, channel: __a[0]?.channel, guild: __a[0]?.guild, member: __a[0]?.member, commandName: __a[0]?.commandName }';
     case 'slashCommand': return '{ interaction: __a[0], user: __a[0]?.user, channel: __a[0]?.channel, guild: __a[0]?.guild, member: __a[0]?.member, commandName: __a[0]?.commandName, options: __a[0]?.options }';
+    case 'prefix': return "(() => { const __m = __a[0]; const __prefix = process.env[__FLOW_PROJECT.prefixEnv || 'PREFIX'] || __FLOW_PROJECT.prefix || '!'; const __parts = String(__m?.content || '').slice(__prefix.length).trim().split(/\\s+/).filter(Boolean); return { message: __m, author: __m?.author, channel: __m?.channel, guild: __m?.guild, member: __m?.member, content: __m?.content, commandName: (__parts.shift() || '').toLowerCase(), args: __parts }; })()";
     case 'buttonInteraction':
     case 'selectInteraction':
     case 'modalSubmit': return `{ interaction: __a[0], customId: __a[0]?.customId, values: __a[0]?.values, fields: ${scriptEvent === 'modalSubmit' ? "Object.fromEntries((__a[0]?.fields?.fields?.values?.() || []).map((__f) => [__f.customId, __f.value]))" : 'undefined'}, user: __a[0]?.user, member: __a[0]?.member, guild: __a[0]?.guild, channel: __a[0]?.channel, message: __a[0]?.message }`;
@@ -966,6 +967,9 @@ function eventContextExpression(scriptEvent) {
     case 'scheduledEventUpdate':
     case 'scheduledEventDelete': return "{ event: __a[0], guild: __a[0]?.guild, action: '" + scriptEvent.replace('scheduledEvent', '').toLowerCase() + "' }";
     case 'error': return '{ error: __a[0] }';
+    case 'trackStart': return '{ player: __a[0], track: __a[1], title: __a[1]?.info?.title, author: __a[1]?.info?.author, guildId: __a[0]?.guildId }';
+    case 'trackEnd': return '{ player: __a[0], track: __a[1], reason: __a[2], guildId: __a[0]?.guildId }';
+    case 'playerError': return '{ node: __a[0], error: __a[1], player: __a[2] }';
     default: return '{ payload: __a.length === 1 ? __a[0] : __a, guild: __a[0]?.guild, channel: __a[0]?.channel }';
   }
 }
@@ -975,6 +979,7 @@ function eventContextExpression(scriptEvent) {
 function eventFilterExpression(scriptEvent) {
   switch (scriptEvent) {
     case 'slashCommand': return '__a[0]?.isChatInputCommand?.()';
+    case 'prefixCommand': return "(__a[0]?.author && !__a[0].author.bot && String(__a[0].content || '').startsWith(process.env[__FLOW_PROJECT.prefixEnv || 'PREFIX'] || __FLOW_PROJECT.prefix || '!'))";
     case 'buttonInteraction': return '__a[0]?.isButton?.()';
     case 'selectInteraction': return '(__a[0]?.isAnySelectMenu?.() || __a[0]?.isStringSelectMenu?.() || __a[0]?.isUserSelectMenu?.() || __a[0]?.isRoleSelectMenu?.() || __a[0]?.isChannelSelectMenu?.() || __a[0]?.isMentionableSelectMenu?.())';
     case 'modalSubmit': return '__a[0]?.isModalSubmit?.()';
@@ -1167,8 +1172,10 @@ const __flow = (${createFlowRuntime.toString()})({
     lines.push('});');
   }
 
+  const lavalinkScripts = eventScripts.filter((item) => EVENTS[item.script.event]?.lavalink);
   for (const item of eventScripts) {
     const mapping = EVENTS[item.script.event];
+    if (mapping?.lavalink) continue;
     const eventName = mapping?.discord || (['raw', 'custom'].includes(item.script.event) ? 'raw' : item.script.event);
     const context = eventContextExpression(item.script.event);
     const filter = eventFilterExpression(item.script.event);
@@ -1176,6 +1183,22 @@ const __flow = (${createFlowRuntime.toString()})({
     if (filter) lines.push(`  if (!(${filter})) return;`);
     lines.push(`  const __ctx = __flowCtx(${q(item.script.id)}, { ...(${context}), eventId: ${q(item.script.event + ':')} + (__a[0]?.id || '') });`);
     lines.push(`  try { await run_${item.sid}(__ctx); } catch (__error) { console.error("[flow:${safe(item.script.name)}]", __error); }`);
+    lines.push('});');
+  }
+
+  if (lavalinkScripts.length) {
+    lines.push('client.once(Events.ClientReady, async () => {');
+    lines.push('  let __manager = null;');
+    lines.push("  try { __manager = await __flow.op({ client }, 'music.connect', __FLOW_PROJECT.lavalink || {}); } catch (__error) { console.error('[flow] Lavalink events need a reachable node', __error.message); return; }");
+    lines.push('  if (!__manager?.on) { console.error("[flow] Lavalink manager does not expose event listeners"); return; }');
+    for (const item of lavalinkScripts) {
+      const mapping = EVENTS[item.script.event];
+      const context = eventContextExpression(item.script.event);
+      lines.push(`  __manager.on(${q(mapping.discord)}, async (...__a) => {`);
+      lines.push(`    const __ctx = __flowCtx(${q(item.script.id)}, { ...(${context}), eventId: ${q(item.script.event + ':')} + (__a[0]?.id || '') });`);
+      lines.push(`    try { await run_${item.sid}(__ctx); } catch (__error) { console.error("[flow:${safe(item.script.name)}]", __error); }`);
+      lines.push('  });');
+    }
     lines.push('});');
   }
 
@@ -1372,7 +1395,7 @@ function renderModular(project, compiled) {
       const file = `events/${fileSlug}.js`;
       const mapping = EVENTS[s.event];
       const eventName = mapping?.discord || s.event;
-      files[file] = `import { flow as __flow, client } from '../runtime-context.js';\n\n${item.code}\n\nexport const event = ${q(eventName)};\nexport function buildContext(...__a) { return ${eventContextExpression(s.event)}; }\nexport async function execute(__ctx) { return run_${item.sid}({ scriptId: ${q(s.id)}, ...__ctx }); }\nexport async function runFrom(__ctx, __start) { return flow_${item.sid}(__ctx, __start); }\n`;
+      files[file] = `import { flow as __flow, client } from '../runtime-context.js';\n\n${item.code}\n\nexport const event = ${q(eventName)};\nexport const lavalink = ${EVENTS[s.event]?.lavalink ? 'true' : 'false'};\nexport const filter = ${eventFilterExpression(s.event) ? `(...__a) => (${eventFilterExpression(s.event)})` : 'null'};\nexport function buildContext(...__a) { return ${eventContextExpression(s.event)}; }\nexport async function execute(__ctx) { return run_${item.sid}({ scriptId: ${q(s.id)}, ...__ctx }); }\nexport async function runFrom(__ctx, __start) { return flow_${item.sid}(__ctx, __start); }\n`;
       eventImports.push({ file, item });
     } else if (s.type === 'function') {
       const file = `functions/${fileSlug}.js`;
@@ -1409,7 +1432,7 @@ function renderModular(project, compiled) {
     files['webhooks.js'] = `import 'dotenv/config';\nimport { client } from './runtime-context.js';\n${imports}\n\n${webhookServerSource(routeExpression)}`;
   }
   const slash = compiled.filter((s) => s.script.type === 'command' && ['slash', 'user', 'message'].includes(s.script.command?.kind || 'slash'));
-  files['main.js'] = `${webhookRoutes.length ? `import { __flowWebhookReady } from './webhooks.js';\nvoid __flowWebhookReady;\n` : ''}import 'dotenv/config';\nimport { Events, REST, Routes } from 'discord.js';\nimport { client } from './client.js';\nimport { flow } from './runtime-context.js';\nimport { project } from './config.js';\nimport { commands } from './commands/index.js';\nimport { events } from './events/index.js';\nimport { modules } from './modules/index.js';\nimport { functions } from './functions/index.js';\n\nconst commandMap = Object.create(null);\nfor (const command of commands) commandMap[command.name] = command;\nfor (const fn of functions) flow.functions[fn.name] = (params, parent) => fn.run(params, parent);\nclient.on(Events.InteractionCreate, async (interaction) => {\n  let name = null;\n  if (interaction.isChatInputCommand?.() || interaction.isUserContextMenuCommand?.() || interaction.isMessageContextMenuCommand?.()) name = interaction.commandName;\n  if (name && commandMap[name]) {\n    try { await commandMap[name].execute(interaction); } catch (error) { console.error('[flow]', name, error); }\n  }\n});\nclient.on(Events.MessageCreate, async (message) => {\n  if (!message || message.author?.bot || !message.content) return;\n  const prefix = process.env[project.prefixEnv || 'PREFIX'] || project.prefix || '!';\n  if (!message.content.startsWith(prefix)) return;\n  const parts = message.content.slice(prefix.length).trim().split(/\\s+/);\n  const name = (parts.shift() || '').toLowerCase();\n  const command = commandMap[name];\n  if (!command || command.kind !== 'prefix') return;\n  try { await command.execute({ message, author: message.author, channel: message.channel, guild: message.guild, member: message.member, args: parts, content: message.content }); } catch (error) { console.error('[flow]', name, error); }\n});\nfor (const mod of events) {\n  client.on(mod.event, async (...args) => {\n    try { await mod.execute(mod.buildContext(...args)); } catch (error) { console.error('[flow]', mod.event, error); }\n  });\n}\nclient.on(Events.ClientReady, async () => {\n  for (const mod of modules) { try { await mod.run({ client }); } catch (error) { console.error('[flow]', error); } }\n  const token = process.env[project.tokenEnv || 'DISCORD_TOKEN'];\n  const data = commands.filter((c) => ['slash', 'user', 'message'].includes(c.kind)).map((c) => c.data);\n  if (token && data.length && process.env.FLOW_DRY_RUN !== '1') {\n    const rest = new REST({ version: '10' }).setToken(token);\n    const guild = process.env[project.guildIdEnv || 'GUILD_ID'];\n    const route = guild ? Routes.applicationGuildCommands(client.user.id, guild) : Routes.applicationCommands(client.user.id);\n    try { await rest.put(route, { body: data }); } catch (error) { console.error('[flow] registration failed', error); }\n  }\n});\nprocess.on('unhandledRejection', (error) => console.error('[flow] unhandled rejection', error));\nif (process.env.FLOW_DRY_RUN !== '1') {\n  const token = process.env[project.tokenEnv || 'DISCORD_TOKEN'];\n  if (!token) console.error('[flow] Discord token is not set');\n  else client.login(token).catch((error) => { console.error('[flow] login failed', error); process.exitCode = 1; });\n}\n`;
+  files['main.js'] = `${webhookRoutes.length ? `import { __flowWebhookReady } from './webhooks.js';\nvoid __flowWebhookReady;\n` : ''}import 'dotenv/config';\nimport { Events, REST, Routes } from 'discord.js';\nimport { client } from './client.js';\nimport { flow } from './runtime-context.js';\nimport { project } from './config.js';\nimport { commands } from './commands/index.js';\nimport { events } from './events/index.js';\nimport { modules } from './modules/index.js';\nimport { functions } from './functions/index.js';\n\nconst commandMap = Object.create(null);\nfor (const command of commands) commandMap[command.name] = command;\nfor (const fn of functions) flow.functions[fn.name] = (params, parent) => fn.run(params, parent);\nclient.on(Events.InteractionCreate, async (interaction) => {\n  let name = null;\n  if (interaction.isChatInputCommand?.() || interaction.isUserContextMenuCommand?.() || interaction.isMessageContextMenuCommand?.()) name = interaction.commandName;\n  if (name && commandMap[name]) {\n    try { await commandMap[name].execute(interaction); } catch (error) { console.error('[flow]', name, error); }\n  }\n});\nclient.on(Events.MessageCreate, async (message) => {\n  if (!message || message.author?.bot || !message.content) return;\n  const prefix = process.env[project.prefixEnv || 'PREFIX'] || project.prefix || '!';\n  if (!message.content.startsWith(prefix)) return;\n  const parts = message.content.slice(prefix.length).trim().split(/\\s+/);\n  const name = (parts.shift() || '').toLowerCase();\n  const command = commandMap[name];\n  if (!command || command.kind !== 'prefix') return;\n  try { await command.execute({ message, author: message.author, channel: message.channel, guild: message.guild, member: message.member, args: parts, content: message.content }); } catch (error) { console.error('[flow]', name, error); }\n});\nconst __lavalinkEvents = events.filter((mod) => mod.lavalink);\nfor (const mod of events.filter((mod) => !mod.lavalink)) {\n  client.on(mod.event, async (...args) => {\n    if (mod.filter && !mod.filter(...args)) return;\n    try { await mod.execute(mod.buildContext(...args)); } catch (error) { console.error('[flow]', mod.event, error); }\n  });\n}\nif (__lavalinkEvents.length) client.once(Events.ClientReady, async () => {\n  let manager = null;\n  try { manager = await flow.op({ client }, 'music.connect', project.lavalink || {}); } catch (error) { console.error('[flow] Lavalink events need a reachable node', error.message); return; }\n  if (!manager?.on) return;\n  for (const mod of __lavalinkEvents) manager.on(mod.event, async (...args) => { try { await mod.execute(mod.buildContext(...args)); } catch (error) { console.error('[flow]', mod.event, error); } });\n});\nclient.on(Events.ClientReady, async () => {\n  for (const mod of modules) { try { await mod.run({ client }); } catch (error) { console.error('[flow]', error); } }\n  const token = process.env[project.tokenEnv || 'DISCORD_TOKEN'];\n  const data = commands.filter((c) => ['slash', 'user', 'message'].includes(c.kind)).map((c) => c.data);\n  if (token && data.length && process.env.FLOW_DRY_RUN !== '1') {\n    const rest = new REST({ version: '10' }).setToken(token);\n    const guild = process.env[project.guildIdEnv || 'GUILD_ID'];\n    const route = guild ? Routes.applicationGuildCommands(client.user.id, guild) : Routes.applicationCommands(client.user.id);\n    try { await rest.put(route, { body: data }); } catch (error) { console.error('[flow] registration failed', error); }\n  }\n});\nprocess.on('unhandledRejection', (error) => console.error('[flow] unhandled rejection', error));\nif (process.env.FLOW_DRY_RUN !== '1') {\n  const token = process.env[project.tokenEnv || 'DISCORD_TOKEN'];\n  if (!token) console.error('[flow] Discord token is not set');\n  else client.login(token).catch((error) => { console.error('[flow] login failed', error); process.exitCode = 1; });\n}\n`;
   return files;
 }
 

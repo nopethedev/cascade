@@ -201,7 +201,7 @@ test('every statement and control definition has a valid block shape', () => {
 test('the palette groups definitions by category and honours search', () => {
   const flow = paletteGroups(NODE_LIBRARY, 'flow');
   assert.ok(flow.length > 8);
-  assert.ok(flow.reduce((sum, group) => sum + group.items.length, 0) === NODE_LIBRARY.length);
+  assert.equal(flow.reduce((sum, group) => sum + group.items.length, 0), NODE_LIBRARY.filter((def) => !def.hidden).length);
   const discord = paletteGroups(NODE_LIBRARY, 'flow', 'discord');
   assert.ok(discord.length >= 1);
   assert.ok(discord.every((group) => group.items.length > 0));
