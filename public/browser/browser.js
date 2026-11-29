@@ -18,6 +18,15 @@ const newTabBtn = $('cb-newtab');
 const bookmarkBar = $('cb-bookmarks');
 const starBtn = $('cb-star');
 const audioBtn = $('cb-audio');
+const downloadsBtn = $('cb-downloads');
+const downloadsPanel = $('cb-downloads-panel');
+const downloadsBadge = $('cb-downloads-badge');
+const findBar = $('cb-find');
+const findInput = $('cb-find-input');
+const findCount = $('cb-find-count');
+const uploadBar = $('cb-upload');
+const uploadName = $('cb-upload-name');
+const uploadInput = $('cb-upload-input');
 
 let socket = null;
 let token = '';
@@ -310,7 +319,7 @@ stage.addEventListener('wheel', (event) => {
 }, { passive: false });
 
 const IGNORED_KEYS = new Set(['F5', 'F11', 'F12']);
-const BLOCKED_COMBOS = new Set(['r', 'w', 't', 'n', 'l', 'p', 's', 'o', 'h', 'j']);
+const BLOCKED_COMBOS = new Set(['r', 'w', 't', 'n', 'l', 'p', 's', 'o', 'h', 'j', 'f']);
 
 function forwardable(event) {
   if (event.target === urlInput || event.target.closest?.('.cb-toolbar')) return false;
@@ -512,6 +521,187 @@ async function toggleBookmark() {
 }
 
 starBtn?.addEventListener('click', toggleBookmark);
+
+/* ------------------------------------------------------------------ find */
+
+function openFind() {
+  if (!findBar) return;
+  findBar.hidden = false;
+  findInput?.focus();
+  findInput?.select();
+}
+
+function closeFind() {
+  if (!findBar || findBar.hidden) return;
+  findBar.hidden = true;
+  if (findCount) findCount.textContent = '';
+  send({ type: 'find-clear' });
+  stage.focus({ preventScroll: true });
+}
+
+function runFind(backwards) {
+  const text = findInput?.value.trim() || '';
+  if (!text) {
+    if (findCount) findCount.textContent = '';
+    return;
+  }
+  send({ type: 'find', text, backwards: Boolean(backwards) });
+}
+
+findBar?.addEventListener('submit', (event) => {
+  event.preventDefault();
+  runFind(false);
+});
+findInput?.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    closeFind();
+  } else if (event.key === 'Enter') {
+    event.preventDefault();
+    runFind(event.shiftKey);
+  }
+});
+$('cb-find-next')?.addEventListener('click', () => runFind(false));
+$('cb-find-prev')?.addEventListener('click', () => runFind(true));
+$('cb-find-close')?.addEventListener('click', closeFind);
+document.querySelector('[data-cb="find"]')?.addEventListener('click', openFind);
+
+/* ------------------------------------------------------------- downloads */
+
+let downloads = [];
+
+function formatSize(bytes) {
+  const size = Number(bytes) || 0;
+  if (size < 1024) return `${size} B`;
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
+  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function renderDownloads() {
+  if (downloadsBadge) {
+    downloadsBadge.hidden = downloads.length === 0;
+    downloadsBadge.textContent = downloads.length > 9 ? '9+' : String(downloads.length);
+  }
+  if (!downloadsPanel) return;
+  downloadsPanel.innerHTML = '';
+  if (!downloads.length) {
+    const empty = document.createElement('p');
+    empty.className = 'cb-downloads-empty';
+    empty.textContent = 'No downloads yet. Files a page downloads can be saved from here.';
+    downloadsPanel.append(empty);
+    return;
+  }
+  for (const entry of downloads) {
+    const row = document.createElement('a');
+    row.className = 'cb-download';
+    row.href = entry.url || `/api/browser/downloads/${encodeURIComponent(entry.name)}`;
+    row.download = entry.name;
+    row.title = `Save ${entry.name}`;
+    row.innerHTML = '<i data-lucide="file-down"></i>';
+    const label = document.createElement('span');
+    label.className = 'cb-download-name';
+    label.textContent = entry.name;
+    const meta = document.createElement('span');
+    meta.className = 'cb-download-meta';
+    meta.textContent = formatSize(entry.size);
+    row.append(label, meta);
+    downloadsPanel.append(row);
+  }
+  paintIcons(downloadsPanel);
+}
+
+async function loadDownloads() {
+  try {
+    const response = await fetch('/api/browser/downloads', { credentials: 'same-origin' });
+    if (!response.ok) return;
+    downloads = (await response.json()).downloads || [];
+    renderDownloads();
+  } catch {
+    /* the tray simply stays empty */
+  }
+}
+
+downloadsBtn?.addEventListener('click', async (event) => {
+  event.stopPropagation();
+  if (!downloadsPanel) return;
+  const open = downloadsPanel.hidden;
+  downloadsPanel.hidden = !open;
+  if (open) await loadDownloads();
+});
+downloadsPanel?.addEventListener('click', (event) => event.stopPropagation());
+document.addEventListener('click', () => {
+  if (downloadsPanel && !downloadsPanel.hidden) downloadsPanel.hidden = true;
+});
+
+/* --------------------------------------------------------------- uploads */
+
+let uploadRequest = null;
+
+function requestUpload(message) {
+  uploadRequest = message;
+  if (uploadBar) {
+    uploadBar.hidden = false;
+    if (uploadName) {
+      let host = '';
+      try { host = message.url && message.url !== 'about:blank' ? new URL(message.url).hostname : ''; } catch { host = ''; }
+      uploadName.textContent = host ? `This page wants a file from ${host}` : 'This page wants a file';
+    }
+  }
+  if (uploadInput) {
+    uploadInput.multiple = Boolean(message.multiple);
+    uploadInput.value = '';
+  } else {
+    toast('The page asked for a file, but this browser cannot open a picker.');
+  }
+}
+
+/* The picker needs a real click, so the prompt bar carries the button. */
+$('cb-upload-pick')?.addEventListener('click', () => uploadInput?.click());
+
+function clearUploadBar() {
+  if (uploadBar) uploadBar.hidden = true;
+  if (uploadInput) uploadInput.value = '';
+  uploadRequest = null;
+}
+
+uploadInput?.addEventListener('change', async () => {
+  const request = uploadRequest;
+  const files = [...(uploadInput.files || [])];
+  clearUploadBar();
+  if (!request || !files.length) return;
+  const form = new FormData();
+  form.append('uploadId', request.id);
+  for (const file of files) form.append('files', file, file.name);
+  try {
+    const response = await fetch('/api/browser/uploads', {
+      method: 'POST', credentials: 'same-origin', body: form,
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      toast(data.error || 'The page could not take that file.');
+      return;
+    }
+    const sent = Array.isArray(data.names) ? data.names : files.map((file) => file.name);
+    toast(`Sent ${sent.join(', ')} to the page`);
+  } catch {
+    toast('Upload failed.');
+  }
+});
+
+$('cb-upload-cancel')?.addEventListener('click', async () => {
+  const request = uploadRequest;
+  clearUploadBar();
+  if (!request) return;
+  try {
+    await fetch('/api/browser/uploads/cancel', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ uploadId: request.id }),
+    });
+  } catch {
+    /* the server also expires unanswered prompts */
+  }
+});
 
 /* ---------------------------------------------------------------- proxy */
 
@@ -748,7 +938,10 @@ document.addEventListener('keydown', (event) => {
     return;
   }
   const key = event.key.toLowerCase();
-  if (key === 't') {
+  if (key === 'f') {
+    event.preventDefault();
+    openFind();
+  } else if (key === 't') {
     event.preventDefault();
     send({ type: 'tab-new' });
   } else if (key === 'w') {
@@ -838,8 +1031,20 @@ function handleMessage(message) {
     case 'notice':
       toast(message.message);
       break;
-    case 'download':
-      toast(`Downloaded ${message.filename}`);
+    case 'download': {
+      downloads = [
+        { name: message.name || message.filename, size: message.size || 0, url: message.url },
+        ...downloads.filter((entry) => entry.name !== (message.name || message.filename)),
+      ].slice(0, 24);
+      renderDownloads();
+      toast(`Downloaded ${message.filename} — open the downloads button to save it`);
+      break;
+    }
+    case 'find-result':
+      if (findCount) findCount.textContent = message.found ? 'Match' : 'No matches';
+      break;
+    case 'upload-request':
+      requestUpload(message);
       break;
     case 'dialog':
       toast(`${message.kind}: ${message.message}`);
@@ -948,5 +1153,6 @@ window.__CASCADE_BROWSER__ = {
 fitCanvas();
 setAudioButton();
 loadBookmarks();
+loadDownloads();
 loadProxy();
 connect();

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import path from 'node:path';
 import {
   normalizeBrowserUrl,
   normalizeProxySettings,
@@ -7,6 +8,8 @@ import {
   issueBrowserToken,
   verifyBrowserToken,
   browserAvailability,
+  safeDownloadName,
+  downloadFilePath,
 } from '../src/browser.js';
 
 test('browser URLs require http(s) and gain a scheme when omitted', () => {
@@ -72,4 +75,18 @@ test('browser availability reports a concrete hint when Chromium is missing', ()
   assert.equal(typeof availability.available, 'boolean');
   assert.equal(typeof availability.profileRoot, 'string');
   if (!availability.available) assert.match(availability.hint, /Chromium|CASCADE_BROWSER_EXECUTABLE/);
+});
+
+test('download names never escape the per-account download folder', () => {
+  assert.equal(safeDownloadName('../../etc/passwd'), 'passwd');
+  assert.equal(safeDownloadName('..'), '');
+  assert.equal(safeDownloadName(''), '');
+  assert.equal(safeDownloadName('report final.pdf'), 'report_final.pdf');
+  assert.equal(safeDownloadName('a/b/c.txt'), 'c.txt');
+
+  const inside = downloadFilePath('user-7', '../../etc/passwd');
+  assert.equal(path.basename(inside), 'passwd');
+  assert.match(inside, /browser[/\\]downloads[/\\]user-user-7[/\\]passwd$/);
+  assert.equal(downloadFilePath('user-7', '..'), null);
+  assert.equal(downloadFilePath('user-7', ''), null);
 });

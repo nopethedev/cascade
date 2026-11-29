@@ -22,7 +22,9 @@
       <button type="submit" title="Go" aria-label="Go"><i data-lucide="arrow-right"></i></button>
     </form>
     <div class="cb-group">
+      <button class="cb-icon" type="button" data-cb="find" title="Find in page (Ctrl+F)" aria-label="Find in page"><i data-lucide="search"></i></button>
       <button class="cb-icon" type="button" id="cb-star" title="Bookmark this page" aria-label="Bookmark this page"><i data-lucide="star"></i></button>
+      <button class="cb-icon" type="button" id="cb-downloads" title="Downloads" aria-label="Downloads"><i data-lucide="download"></i><span class="cb-badge" id="cb-downloads-badge" hidden>0</span></button>
       <button class="cb-icon" type="button" id="cb-audio" title="Sound — click to enable" aria-label="Sound"><i data-lucide="volume-x"></i></button>
       <button class="cb-icon" type="button" id="cb-proxy" title="Proxy mode — route every request through a proxy" aria-label="Proxy mode"><i data-lucide="waypoints"></i></button>
       <button class="cb-icon" type="button" id="cb-lock" title="Mouse lock for first-person games" aria-label="Mouse lock"><i data-lucide="mouse-pointer-click"></i><span>Mouse lock</span></button>
@@ -33,6 +35,25 @@
     <span class="cb-proxy-badge" id="cb-proxy-badge" hidden></span>
     <span class="cb-status" id="cb-status">Starting Chromium…</span>
   </div>
+
+  <form class="cb-find" id="cb-find" hidden autocomplete="off" role="search">
+    <i data-lucide="search"></i>
+    <input id="cb-find-input" type="text" placeholder="Find in page" aria-label="Find in page" spellcheck="false" />
+    <span class="cb-find-count" id="cb-find-count" aria-live="polite"></span>
+    <button type="button" id="cb-find-prev" title="Previous match (Shift+Enter)" aria-label="Previous match"><i data-lucide="chevron-up"></i></button>
+    <button type="button" id="cb-find-next" title="Next match (Enter)" aria-label="Next match"><i data-lucide="chevron-down"></i></button>
+    <button type="button" id="cb-find-close" title="Close (Esc)" aria-label="Close find"><i data-lucide="x"></i></button>
+  </form>
+
+  <div class="cb-downloads" id="cb-downloads-panel" hidden aria-label="Downloads"></div>
+
+  <div class="cb-upload" id="cb-upload" hidden>
+    <i data-lucide="upload"></i>
+    <span id="cb-upload-name">Choose a file…</span>
+    <button type="button" class="cb-button" id="cb-upload-pick">Choose file</button>
+    <button type="button" class="cb-icon" id="cb-upload-cancel" title="Cancel">Cancel</button>
+  </div>
+  <input type="file" id="cb-upload-input" hidden />
 
   <form class="cb-proxy-panel" id="cb-proxy-panel" hidden autocomplete="off">
     <div class="cb-proxy-head">

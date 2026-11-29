@@ -5,6 +5,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import express from 'express';
 import { WebSocketServer } from 'ws';
+import multer from 'multer';
 import { chromium } from 'playwright-core';
 import { config, dataDir } from './config.js';
 import { requireLogin } from './auth.js';
@@ -49,6 +50,13 @@ const BASE_ARGS = [
 ];
 
 const sessions = new Map();
+
+/* Page file pickers are answered by the Cascade client; the bytes only need to
+   reach Chromium's chooser, so they never go through the normal file store. */
+const uploadMemory = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 64 * 1024 * 1024, files: 12, fields: 4 },
+});
 
 /* -------------------------------------------------------------------------- */
 /* Audio                                                                      */
@@ -264,6 +272,56 @@ function profileDir(userId) {
 
 function downloadDir(userId) {
   return path.join(dataDir(), 'browser', 'downloads', `user-${String(userId).replace(/[^a-zA-Z0-9_-]/g, '')}`);
+}
+
+const DOWNLOAD_LIMIT = 24;
+
+/** Keeps a download to one plain filename so it can never escape its folder
+ *  or break the Content-Disposition header. */
+export function safeDownloadName(input) {
+  const base = path.posix.basename(String(input || '').replace(/\\/g, '/'))
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .slice(0, 120);
+  return !base || base === '.' || base === '..' ? '' : base;
+}
+
+/** Resolves a download for one account, or null when the name is unusable. */
+export function downloadFilePath(userId, name) {
+  const safe = safeDownloadName(name);
+  if (!safe) return null;
+  const dir = downloadDir(userId);
+  const full = path.join(dir, safe);
+  return path.dirname(path.resolve(full)) === path.resolve(dir) ? full : null;
+}
+
+export async function listDownloads(userId) {
+  const dir = downloadDir(userId);
+  try {
+    const entries = [];
+    for (const name of (await fsp.readdir(dir)).slice(0, 200)) {
+      const safe = safeDownloadName(name);
+      if (!safe) continue;
+      const stat = await fsp.stat(path.join(dir, name)).catch(() => null);
+      if (!stat?.isFile()) continue;
+      entries.push({ name: safe, size: stat.size, at: stat.mtimeMs });
+    }
+    return entries.sort((a, b) => b.at - a.at).slice(0, DOWNLOAD_LIMIT);
+  } catch {
+    return [];
+  }
+}
+
+/** Avoids overwriting an earlier download with the same filename. */
+async function uniqueDownloadTarget(dir, name) {
+  const split = /^(.*?)(\.[^.]*)?$/.exec(name);
+  const stem = split?.[1] || name;
+  const ext = split?.[2] || '';
+  for (let index = 0; index < 40; index += 1) {
+    const candidate = index === 0 ? name : `${stem}-${index}${ext}`;
+    const free = await fsp.access(path.join(dir, candidate)).then(() => false).catch(() => true);
+    if (free) return path.join(dir, candidate);
+  }
+  return path.join(dir, `${Date.now().toString(36)}-${name}`);
 }
 
 function bookmarkFile(userId) {
@@ -570,7 +628,28 @@ function attachPage(session, page) {
     const id = session.tabIds.get(page);
     if (id) session.tabs.delete(id);
     session.cdps.delete(page);
+    for (const [key, entry] of session.choosers) {
+      if (entry.page === page) session.choosers.delete(key);
+    }
     broadcastTabs(session);
+  });
+  /* A page's file picker cannot exist in the streamed viewport, so it is
+     answered by Cascade: the client picks a real file and we hand it to
+     Chromium through the chooser Playwright already holds. */
+  page.on('filechooser', (chooser) => {
+    session.nextUploadId += 1;
+    const id = `up-${session.nextUploadId}`;
+    session.choosers.set(id, { chooser, page, at: Date.now() });
+    broadcast(session, {
+      type: 'upload-request', id, multiple: chooser.isMultiple(),
+      tab: session.tabIds.get(page) || null, url: page.url(),
+    });
+    setTimeout(() => {
+      const entry = session.choosers.get(id);
+      if (!entry) return;
+      session.choosers.delete(id);
+      entry.chooser.setFiles([]).catch(() => {});
+    }, 120000).unref?.();
   });
   page.on('dialog', async (dialog) => {
     broadcast(session, { type: 'dialog', kind: dialog.type(), message: dialog.message() });
@@ -583,11 +662,19 @@ function attachPage(session, page) {
   });
   page.on('download', async (download) => {
     try {
-      await fsp.mkdir(downloadDir(session.userId), { recursive: true });
-      const name = String(download.suggestedFilename() || 'download').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120) || 'download';
-      const target = path.join(downloadDir(session.userId), name);
+      const dir = downloadDir(session.userId);
+      await fsp.mkdir(dir, { recursive: true });
+      const name = safeDownloadName(download.suggestedFilename()) || 'download';
+      const target = await uniqueDownloadTarget(dir, name);
       await download.saveAs(target);
-      broadcast(session, { type: 'download', filename: name });
+      const size = await fsp.stat(target).then((stat) => stat.size).catch(() => 0);
+      broadcast(session, {
+        type: 'download',
+        filename: name,
+        name: path.basename(target),
+        size,
+        url: `/api/browser/downloads/${encodeURIComponent(path.basename(target))}`,
+      });
     } catch (error) {
       broadcast(session, { type: 'notice', message: `Download failed: ${error.message}` });
     }
@@ -658,6 +745,8 @@ async function createSession(userId) {
     cdps: new WeakMap(),
     attached: new WeakSet(),
     nextTabId: 0,
+    choosers: new Map(),
+    nextUploadId: 0,
     audio: null,
     audioProc: null,
   };
@@ -954,6 +1043,24 @@ async function handleMessage(session, message) {
     case 'move-relative':
       await dispatchRelativeMove(session, message);
       return;
+    case 'find': {
+      const text = String(message.text || '').slice(0, 200);
+      if (!text) return;
+      const found = await page.evaluate(({ query, backwards }) => {
+        try {
+          return window.find(query, false, Boolean(backwards), true, false, true, false);
+        } catch {
+          return false;
+        }
+      }, { query: text, backwards: Boolean(message.backwards) }).catch(() => false);
+      broadcast(session, { type: 'find-result', text, found: Boolean(found) });
+      return;
+    }
+    case 'find-clear':
+      await page.evaluate(() => {
+        try { window.getSelection()?.removeAllRanges(); } catch { /* ignore */ }
+      }).catch(() => {});
+      return;
     case 'clear-data':
       await clearBrowsingData(session);
       broadcast(session, { type: 'notice', message: 'Cookies and site data cleared.' });
@@ -1046,6 +1153,76 @@ export function createBrowserRouter() {
     await writeBookmarks(req.user.id, next);
     res.setHeader('Cache-Control', 'no-store');
     res.json({ bookmarks: next });
+  }));
+
+  router.get('/api/browser/downloads', requireLogin, wrap(async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ downloads: await listDownloads(req.user.id) });
+  }));
+
+  router.get('/api/browser/downloads/:name', requireLogin, wrap(async (req, res) => {
+    const file = downloadFilePath(req.user.id, req.params.name);
+    if (!file) return res.status(400).json({ error: 'Invalid download name.' });
+    const stat = await fsp.stat(file).catch(() => null);
+    if (!stat?.isFile()) return res.status(404).json({ error: 'That download is no longer available.' });
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Length', String(stat.size));
+    res.setHeader('Content-Disposition', `attachment; filename="${path.basename(file)}"`);
+    fs.createReadStream(file).on('error', () => res.destroy()).pipe(res);
+  }));
+
+  router.post('/api/browser/uploads', requireLogin, uploadMemory.array('files', 12), wrap(async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const session = sessions.get(String(req.user.id));
+    const id = String(req.body?.uploadId || '');
+    const entry = session?.choosers.get(id);
+    if (!session || !entry) {
+      return res.status(410).json({ error: 'That file prompt expired. Click the page again.' });
+    }
+    session.choosers.delete(id);
+    const files = Array.isArray(req.files) ? req.files : [];
+    if (!files.length) {
+      await entry.chooser.setFiles([]).catch(() => {});
+      return res.json({ ok: true, canceled: true });
+    }
+    /* A private folder per request keeps the user's own filename, which pages
+       display, without two uploads ever colliding. */
+    const dir = path.join(
+      dataDir(), 'browser', 'uploads',
+      `user-${String(req.user.id).replace(/[^a-zA-Z0-9_-]/g, '')}`,
+      Date.now().toString(36) + '-' + crypto.randomBytes(4).toString('hex'),
+    );
+    const written = [];
+    try {
+      await fsp.mkdir(dir, { recursive: true });
+      for (const [index, file] of files.entries()) {
+        const name = safeDownloadName(file.originalname) || `upload-${index + 1}.bin`;
+        const target = path.join(dir, name);
+        await fsp.writeFile(target, file.buffer);
+        written.push(target);
+      }
+      await entry.chooser.setFiles(written);
+    } catch (error) {
+      await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+      return res.status(409).json({ error: `Could not attach the file: ${String(error.message || error)}` });
+    }
+    setTimeout(() => {
+      fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+    }, 60000).unref?.();
+    res.json({ ok: true, names: files.map((file) => file.originalname) });
+  }));
+
+  router.post('/api/browser/uploads/cancel', requireLogin, wrap(async (req, res) => {
+    const session = sessions.get(String(req.user.id));
+    const id = String(req.body?.uploadId || '');
+    const entry = session?.choosers.get(id);
+    if (entry) {
+      session.choosers.delete(id);
+      await entry.chooser.setFiles([]).catch(() => {});
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true });
   }));
 
   router.post('/api/browser/restart', requireLogin, wrap(async (req, res) => {
