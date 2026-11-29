@@ -1,8 +1,9 @@
 /* Cascade Flow — visual Discord bot IDE.
    The graph is the source of truth. Every mutation goes through commit(), which
    schedules the shared autosave and the server-side compiler. */
-import { NODE_LIBRARY, NODE_BY_TYPE, NODE_CATEGORIES, COMMAND_TYPES, EVENTS } from '/public/flow/nodes.mjs';
+import { NODE_LIBRARY, NODE_BY_TYPE, NODE_CATEGORIES, COMMAND_TYPES, EVENTS, docsFor, searchNodeDefs, nodeAliases, pinsFor } from '/public/flow/nodes.mjs';
 import { normalizeFlow, blankScript, flowId, SCRIPT_TYPES } from '/public/flow/schema.mjs';
+import { canConnect, typeColor, typeLabel, knownPropertiesFor } from '/public/flow/types.mjs';
 import { scanFlowSecrets, redactFlowSecrets } from '/public/flow/secrets.mjs';
 import { createBlockEditor } from '/public/blocks/editor.js';
 import { graphFromBlocks } from '/public/blocks/model.mjs';
@@ -49,6 +50,18 @@ let suppressCanvasClick = false;
 const collapsedFolders = new Set();
 const consoleLines = [];
 
+/* Multi-selection, snap, favourites and large-graph culling. */
+let selection = new Set();
+let snapToGrid = localStorage.getItem('flow.snap') === '1';
+let favorites = new Set(JSON.parse(localStorage.getItem('flow.favorites') || '[]'));
+let recentNodes = JSON.parse(localStorage.getItem('flow.recent') || '[]');
+let pendingConnection = null;
+let graphSearchMatches = [];
+let graphSearchIndex = 0;
+let viewportFrame = 0;
+let lastRenderCount = 0;
+const collapsedGroups = new Set();
+
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const safeColor = (value) => /^#[0-9a-f]{3,8}$/i.test(String(value || '')) ? String(value) : '#f43f5e';
 const activeScript = () => content.scripts.find((s) => s.id === activeScriptId) || content.scripts[0] || null;
@@ -85,6 +98,29 @@ function rebuildCustomDefs() {
 rebuildCustomDefs();
 const defOf = (node) => (node ? customDefs.get(node.type) || NODE_BY_TYPE.get(node.type) : null);
 const blockDef = (type) => customDefs.get(type) || NODE_BY_TYPE.get(type) || null;
+
+function setSelection(ids, primary = null) {
+  selection = new Set([...ids].filter(Boolean));
+  selectedNodeId = primary || [...selection][0] || null;
+  if (!selection.size) selectedEdgeId = null;
+}
+function isSelected(id) { return selection.has(id) || id === selectedNodeId; }
+function selectedNodes() {
+  const script = activeScript();
+  if (!script) return [];
+  return script.graph.nodes.filter((node) => isSelected(node.id));
+}
+function rememberRecent(type) {
+  recentNodes = [type, ...recentNodes.filter((item) => item !== type)].slice(0, 10);
+  localStorage.setItem('flow.recent', JSON.stringify(recentNodes));
+}
+function toggleFavorite(type) {
+  if (favorites.has(type)) favorites.delete(type); else favorites.add(type);
+  localStorage.setItem('flow.favorites', JSON.stringify([...favorites]));
+}
+function nodePins(node) {
+  return pinsFor(node, { defOf: blockDef, script: activeScript(), scripts: content.scripts });
+}
 const NODE_ICONS = {
   Events: 'zap', Commands: 'terminal', Messages: 'message-square', Components: 'mouse-pointer',
   Guild: 'users', Logic: 'git-branch', Data: 'database', Database: 'database', AI: 'sparkles',
@@ -143,7 +179,7 @@ function snapshot() {
 function restoreSnapshot(raw) {
   content = normalizeFlow(JSON.parse(raw));
   if (!content.scripts.find((s) => s.id === activeScriptId)) activeScriptId = content.scripts[0]?.id || null;
-  selectedNodeId = null;
+  setSelection([]);
   selectedEdgeId = null;
   renderAll();
   if (viewMode === 'blocks') blockEditor?.load(activeScript(), { force: true });
@@ -234,6 +270,18 @@ function applyView() {
   // or zooming the camera only changes the world transform. Rebuilding every
   // edge here used to force layout on each pointermove and made panning stall.
   scheduleMinimap();
+  scheduleViewportRender();
+}
+
+function scheduleViewportRender() {
+  const total = activeScript()?.graph.nodes.length || 0;
+  if (total <= 120) return;
+  clearTimeout(viewportFrame);
+  viewportFrame = setTimeout(() => {
+    viewportFrame = 0;
+    if (dragState) return;
+    renderNodes();
+  }, 120);
 }
 
 /* ------------------------------------------------------------------ explorer */
@@ -270,7 +318,7 @@ function renderExplorer() {
     row.addEventListener('click', (e) => {
       if (e.target.closest('[data-toggle-script]')) return;
       activeScriptId = row.dataset.script;
-      selectedNodeId = null;
+      setSelection([]);
       selectedEdgeId = null;
       inspectorTab = 'node';
       $('flow-shell')?.classList.remove('has-explorer');
@@ -334,7 +382,7 @@ function showScriptMenu(script, x, y) {
     copy.graph.nodes = copy.graph.nodes.map((n) => ({ ...n, id: flowId('n') }));
     content.scripts.push(copy);
     activeScriptId = copy.id;
-    selectedNodeId = null;
+    setSelection([]);
     renderAll();
     markDirty();
   });
@@ -387,7 +435,7 @@ function addSpecialNode(type, worldX, worldY) {
   snapshot();
   const node = { id: flowId('n'), type, x: Math.round(worldX), y: Math.round(worldY), config: type === 'group' ? { title: 'Group', width: 440, height: 280 } : { text: type === 'comment' ? 'Right-click the canvas to add comments.' : '' } };
   script.graph.nodes.push(node);
-  selectedNodeId = node.id;
+  setSelection([node.id]);
   selectedEdgeId = null;
   renderAll();
   markDirty();
@@ -396,17 +444,10 @@ function addSpecialNode(type, worldX, worldY) {
 function showCanvasMenu(x, y) {
   const worldPoint = screenToWorld(x, y);
   showContextMenu([
-    { label: 'Add node…', shortcut: 'A', action: () => { libraryCategory = 'All'; libraryQuery = ''; if ($('library-search')) $('library-search').value = ''; renderLibrary(); openDialog('flow-library'); } },
+    { label: 'Add node…', shortcut: 'A', action: () => openLibrary() },
     { label: 'Add comment', action: () => addSpecialNode('comment', worldPoint.x, worldPoint.y) },
     { label: 'Add group', action: () => addSpecialNode('group', worldPoint.x, worldPoint.y) },
-    { label: 'Paste node', shortcut: 'Ctrl+V', disabled: !clipboard || READONLY, action: () => {
-      const copy = { ...JSON.parse(JSON.stringify(clipboard)), id: flowId('n'), x: Math.round(worldPoint.x), y: Math.round(worldPoint.y) };
-      snapshot();
-      activeScript()?.graph.nodes.push(copy);
-      selectedNodeId = copy.id;
-      renderAll();
-      markDirty();
-    } },
+    { label: 'Paste', shortcut: 'Ctrl+V', disabled: !clipboard || READONLY, action: () => pasteClipboard(worldPoint) },
     '-',
     { label: 'Fit graph', shortcut: 'F', action: fitView },
     { label: 'Auto layout', action: autoLayout, disabled: !!READONLY },
@@ -432,15 +473,15 @@ function showNodeMenu(node, x, y) {
       renderAll(); markDirty();
     } },
     '-',
-    { label: 'Delete node', danger: true, action: () => { selectedNodeId = node.id; deleteSelectedNode(); }, disabled: !!READONLY },
+    { label: 'Delete selected', danger: true, action: () => { setSelection([node.id]); deleteSelectedNode(); }, disabled: !!READONLY },
   ], x, y);
 }
 
 function showEdgeMenu(edge, x, y) {
   const script = activeScript();
   showContextMenu([
-    { label: 'Select source node', action: () => { selectedNodeId = edge.from.node; selectedEdgeId = null; inspectorTab = 'node'; renderAll(); } },
-    { label: 'Select target node', action: () => { selectedNodeId = edge.to.node; selectedEdgeId = null; inspectorTab = 'node'; renderAll(); } },
+    { label: 'Select source node', action: () => { setSelection([edge.from.node]); selectedEdgeId = null; inspectorTab = 'node'; renderAll(); } },
+    { label: 'Select target node', action: () => { setSelection([edge.to.node]); selectedEdgeId = null; inspectorTab = 'node'; renderAll(); } },
     '-',
     { label: 'Delete connection', danger: true, disabled: !!READONLY, action: () => {
       snapshot();
@@ -464,8 +505,39 @@ function showPinMenu(info, x, y) {
         : !(edge.from.node === info.node.id && edge.from.pin === info.pin.id)));
       renderAll(); markDirty();
     } },
-    { label: 'Connect from here', disabled: !!READONLY, action: () => { selectedNodeId = info.node.id; renderNodes(); const el = sourcePin(info.node.id, info.pin.id, info.side); if (el) el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: x, clientY: y, button: 0 })); } },
+    { label: 'Connect from here', disabled: !!READONLY, action: () => { setSelection([info.node.id]); renderNodes(); const el = sourcePin(info.node.id, info.pin.id, info.side); if (el) el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: x, clientY: y, button: 0 })); } },
   ], x, y);
+}
+
+function groupRect(group) {
+  return {
+    x: Number(group.x) || 0, y: Number(group.y) || 0,
+    w: Math.max(240, Number(group.config?.width) || 440),
+    h: Math.max(140, Number(group.config?.height) || 280),
+  };
+}
+
+function collapsedRects() {
+  const script = activeScript();
+  if (!script) return [];
+  return script.graph.nodes
+    .filter((node) => defOf(node)?.special === 'group' && collapsedGroups.has(node.id))
+    .map(groupRect);
+}
+
+function insideCollapsed(node) {
+  if (defOf(node)?.special === 'group') return false;
+  const x = Number(node.x) || 0; const y = Number(node.y) || 0;
+  return collapsedRects().some((rect) => x >= rect.x && y >= rect.y && x <= rect.x + rect.w && y <= rect.y + rect.h);
+}
+
+function viewportWorld() {
+  const r = wrap.getBoundingClientRect();
+  const margin = 320 / view.zoom;
+  return {
+    x1: (-view.x) / view.zoom - margin, y1: (-view.y) / view.zoom - margin,
+    x2: (-view.x + r.width) / view.zoom + margin, y2: (-view.y + r.height) / view.zoom + margin,
+  };
 }
 
 function renderNodes() {
@@ -475,38 +547,68 @@ function renderNodes() {
     return;
   }
   const selected = selectedNodeId;
+  const total = script.graph.nodes.length;
+  // Large graphs render only what the viewport can show. Below the threshold
+  // we keep the whole graph in the DOM so measuring pins stays trivial.
+  const cull = total > 120 ? viewportWorld() : null;
+  let rendered = 0;
   nodesEl.innerHTML = script.graph.nodes.map((node) => {
     const def = defOf(node);
     if (!def) {
       return `<div class="flow-node selected" data-id="${esc(node.id)}" style="left:${Number(node.x) || 0}px;top:${Number(node.y) || 0}px;border-color:#f43f5e"><div class="fn-head"><span class="fn-ico">!</span><span class="fn-title">Unknown: ${esc(node.type)}</span></div><div class="fn-text">Remove this node or install its custom package.</div></div>`;
     }
+    if (insideCollapsed(node)) return '';
+    if (cull) {
+      const width = def.special === 'group' ? Number(node.config?.width) || 440 : def.width || 230;
+      const x = Number(node.x) || 0; const y = Number(node.y) || 0;
+      if (x + width < cull.x1 || x > cull.x2 || y + 170 < cull.y1 || y > cull.y2) return '';
+    }
+    rendered += 1;
     if (def.special === 'comment') {
-      return `<div class="flow-node special-comment ${selected === node.id ? 'selected' : ''}" data-id="${esc(node.id)}" style="left:${Number(node.x) || 0}px;top:${Number(node.y) || 0}px"><div class="fn-text">${esc(node.config?.text || 'Comment')}</div></div>`;
+      return `<div class="flow-node special-comment ${isSelected(node.id) ? 'selected' : ''} ${selection.size > 1 && isSelected(node.id) ? 'multi' : ''}" data-id="${esc(node.id)}" style="left:${Number(node.x) || 0}px;top:${Number(node.y) || 0}px"><div class="fn-text">${esc(node.config?.text || 'Comment')}</div></div>`;
     }
     if (def.special === 'group') {
-      const width = Math.max(240, Number(node.config?.width) || 440);
-      const height = Math.max(140, Number(node.config?.height) || 280);
-      return `<div class="flow-node special-group ${selected === node.id ? 'selected' : ''}" data-id="${esc(node.id)}" style="left:${Number(node.x) || 0}px;top:${Number(node.y) || 0}px;width:${width}px;height:${height}px"><div class="fn-group-title">${esc(node.config?.title || 'Group')}</div></div>`;
+      const { w: width, h: height } = groupRect(node);
+      const collapsed = collapsedGroups.has(node.id);
+      const inside = script.graph.nodes.filter((child) => {
+        if (child.id === node.id) return false;
+        const cx = Number(child.x) || 0; const cy = Number(child.y) || 0;
+        return cx >= (Number(node.x) || 0) && cy >= (Number(node.y) || 0) && cx <= (Number(node.x) || 0) + width && cy <= (Number(node.y) || 0) + height;
+      }).length;
+      return `<div class="flow-node special-group ${isSelected(node.id) ? 'selected' : ''} ${collapsed ? 'collapsed' : ''}" data-id="${esc(node.id)}" style="left:${Number(node.x) || 0}px;top:${Number(node.y) || 0}px;width:${width}px;height:${height}px"><div class="fn-group-title">${esc(node.config?.title || 'Group')}<small>${collapsed ? ` · ${inside} hidden` : ''}</small></div><button class="fn-group-toggle" type="button" data-group-toggle="${esc(node.id)}">${collapsed ? 'Expand' : 'Collapse'}</button></div>`;
     }
-    const inputs = (def.inputs || []).map((pin) => pinHtml(node, pin, 'in')).join('');
-    const outputs = (def.outputs || []).map((pin) => pinHtml(node, pin, 'out')).join('');
+    const pins = nodePins(node);
+    const inputs = (pins.inputs || []).map((pin) => pinHtml(node, pin, 'in')).join('');
+    const outputs = (pins.outputs || []).map((pin) => pinHtml(node, pin, 'out')).join('');
     const summary = nodeSummary(node, def);
-    return `<div class="flow-node ${selected === node.id ? 'selected' : ''}" data-id="${esc(node.id)}" style="left:${Number(node.x) || 0}px;top:${Number(node.y) || 0}px;width:${def.width || 230}px;--node-color:${safeColor(def.color)}">
+    return `<div class="flow-node ${isSelected(node.id) ? 'selected' : ''} ${selection.size > 1 && isSelected(node.id) ? 'multi' : ''}" data-id="${esc(node.id)}" style="left:${Number(node.x) || 0}px;top:${Number(node.y) || 0}px;width:${def.width || 230}px;--node-color:${safeColor(def.color)}">
       <div class="fn-head"><span class="fn-ico">${nodeIcon(def)}</span><span class="fn-title">${esc(def.title)}</span><span class="fn-badge">${esc(def.category)}</span></div>
       <div class="fn-body"><div class="fn-col in">${inputs}</div><div class="fn-col out">${outputs}</div></div>
       ${summary ? `<div class="fn-summary">${esc(summary)}</div>` : ''}
     </div>`;
   }).join('');
+  lastRenderCount = rendered;
+  updateSelectionHud();
   $('flow-empty').hidden = script.graph.nodes.length > 0;
   requestAnimationFrame(() => renderEdges());
 }
 
+function updateSelectionHud() {
+  const hud = $('flow-selection-hud');
+  if (!hud) return;
+  hud.hidden = selection.size < 2;
+  const label = $('flow-selection-count');
+  if (label) label.textContent = `${selection.size} selected`;
+  $('flow-snap-toggle')?.classList.toggle('on', snapToGrid);
+}
+
 function pinHtml(node, pin, side) {
   const kind = pin.kind === 'exec' ? 'exec' : 'data';
-  return `<div class="flow-pin ${side} ${kind}" data-node="${esc(node.id)}" data-pin="${esc(pin.id)}" data-side="${side}" data-type="${esc(pin.type)}" data-kind="${esc(pin.kind)}" title="${esc(pin.label || pin.id)} · ${esc(pin.type)}">
-    ${side === 'in' ? '<span class="pin-dot"></span>' : ''}
-    <span class="pin-label">${esc(pin.label || pin.id)}</span>
-    ${side === 'out' ? '<span class="pin-dot"></span>' : ''}
+  const color = kind === 'exec' ? '#f43f5e' : typeColor(pin.type);
+  return `<div class="flow-pin ${side} ${kind}${pin.required ? ' required' : ''}" data-node="${esc(node.id)}" data-pin="${esc(pin.id)}" data-side="${side}" data-type="${esc(pin.type)}" data-kind="${esc(pin.kind)}" title="${esc(pin.label || pin.id)} · ${esc(typeLabel(pin.type))}${pin.required ? ' · required' : ''}">
+    ${side === 'in' ? `<span class="pin-dot" style="--pin-color:${color}"></span>` : ''}
+    <span class="pin-label">${esc(pin.label || pin.id)}${pin.required ? ' *' : ''}</span>
+    ${side === 'out' ? `<span class="pin-dot" style="--pin-color:${color}"></span>` : ''}
   </div>`;
 }
 
@@ -583,6 +685,9 @@ function renderEdges() {
   edgesSvg.style.height = `${Math.max(3000, (bounds?.maxY || 0) + 500)}px`;
   const ns = 'http://www.w3.org/2000/svg';
   for (const edge of script.graph.edges) {
+    const fromNode = nodeById(edge.from.node);
+    const toNode = nodeById(edge.to.node);
+    if (!fromNode || !toNode || insideCollapsed(fromNode) || insideCollapsed(toNode)) continue;
     const a = pinWorldPos(edge.from.node, 'out', edge.from.pin);
     const b = pinWorldPos(edge.to.node, 'in', edge.to.pin);
     if (!a || !b) continue;
@@ -597,7 +702,7 @@ function renderEdges() {
     path.addEventListener('click', (e) => {
       e.stopPropagation();
       selectedEdgeId = edge.id;
-      selectedNodeId = null;
+      setSelection([]);
       inspectorTab = 'node';
       renderNodes();
       renderInspector();
@@ -666,8 +771,7 @@ function screenToWorld(clientX, clientY) {
 }
 
 function compatible(from, to) {
-  const a = String(from || 'any').toLowerCase(), b = String(to || 'any').toLowerCase();
-  return a === b || a === 'any' || b === 'any' || a === 'json' || b === 'json' || (a === 'number' && b === 'string') || (a === 'string' && b === 'number');
+  return canConnect(from, to).ok;
 }
 
 function pinElInfo(el) {
@@ -676,7 +780,8 @@ function pinElInfo(el) {
   const def = defOf(node);
   if (!node || !def) return null;
   const side = el.dataset.side === 'in' ? 'in' : 'out';
-  const pin = (side === 'out' ? def.outputs : def.inputs || []).find((p) => p.id === el.dataset.pin);
+  const pins = nodePins(node);
+  const pin = (side === 'out' ? pins.outputs : pins.inputs || []).find((p) => p.id === el.dataset.pin);
   if (!pin) return null;
   return { el, node, def, side, pin };
 }
@@ -728,7 +833,8 @@ function tryConnect(targetEl, source = connecting ? pinElInfo(connecting.el) : n
     return false;
   }
   if (!compatible(from.pin.type, to.pin.type)) {
-    toast(`Type mismatch: ${from.pin.type} → ${to.pin.type}. Insert Convert Type.`, true);
+    const verdict = canConnect(from.pin.type, to.pin.type);
+    toast(`${verdict.reason} ${verdict.suggestion || ''}`.trim(), true);
     return false;
   }
   const script = activeScript();
@@ -741,7 +847,7 @@ function tryConnect(targetEl, source = connecting ? pinElInfo(connecting.el) : n
     script.graph.edges.push({ id: flowId('w'), from: { node: from.node.id, pin: from.pin.id }, to: { node: to.node.id, pin: to.pin.id }, kind: from.pin.kind === 'exec' ? 'exec' : 'data' });
   }
   selectedEdgeId = null;
-  selectedNodeId = to.node.id;
+  setSelection([to.node.id]);
   renderAll();
   markDirty();
   toast(duplicate ? 'Already connected' : `Connected ${from.pin.label || from.pin.id} → ${to.pin.label || to.pin.id}`);
@@ -816,7 +922,11 @@ function startConnection(e, pinEl) {
       toast('Now click an input pin to finish the connection');
       return;
     }
+    // Dropped in empty space: search for a node that can accept this pin and
+    // connect it automatically once chosen.
+    pendingConnection = { nodeId: live.node.id, pinId: live.pin.id, side: live.side, type: live.pin.type, kind: live.pin.kind };
     cancelConnection();
+    openLibrary({ compatibleWith: pendingConnection });
   };
   document.addEventListener('pointermove', move);
   document.addEventListener('pointerup', up, { once: true });
@@ -828,7 +938,7 @@ function startNodeDrag(e, nodeEl) {
   if (!node) return;
   e.preventDefault();
   e.stopPropagation();
-  selectedNodeId = node.id;
+  if (!isSelected(node.id)) setSelection([node.id]);
   selectedEdgeId = null;
   inspectorTab = 'node';
   $('flow-shell')?.classList.remove('has-explorer');
@@ -836,43 +946,57 @@ function startNodeDrag(e, nodeEl) {
   // Update the selection in place. Re-rendering the whole node layer here used
   // to detach this node from the DOM, so dragging changed data without moving
   // anything on screen.
-  for (const el of nodesEl.querySelectorAll('.flow-node')) el.classList.toggle('selected', el.dataset.id === node.id);
+  for (const el of nodesEl.querySelectorAll('.flow-node')) el.classList.toggle('selected', isSelected(el.dataset.id));
   renderInspector();
-  const start = { x: e.clientX, y: e.clientY, nx: Number(node.x) || 0, ny: Number(node.y) || 0 };
-  dragState = { node, start, el: nodeEl };
-  nodeEl.classList.add('dragging');
+  const start = { x: e.clientX, y: e.clientY };
+  const moving = selectedNodes().map((item) => ({
+    node: item,
+    nx: Number(item.x) || 0,
+    ny: Number(item.y) || 0,
+    el: nodesEl.querySelector(`.flow-node[data-id="${CSS.escape(item.id)}"]`),
+  })).filter((item) => item.el);
+  dragState = { nodes: moving, start, el: nodeEl };
+  for (const item of moving) item.el.classList.add('dragging');
   let moved = false;
   const paint = () => {
     dragFrame = 0;
     if (!dragState) return;
-    nodeEl.style.transform = `translate(${node.x - start.nx}px, ${node.y - start.ny}px)`;
-    updateNodeEdges(node.id);
+    for (const item of dragState.nodes) {
+      item.el.style.transform = `translate(${item.node.x - item.nx}px, ${item.node.y - item.ny}px)`;
+    }
+    for (const item of dragState.nodes) updateNodeEdges(item.node.id);
   };
   const move = (ev) => {
     if (!dragState) return;
-    const nx = Math.round(start.nx + (ev.clientX - start.x) / view.zoom);
-    const ny = Math.round(start.ny + (ev.clientY - start.y) / view.zoom);
-    if (!moved && (Math.abs(nx - start.nx) > 1 || Math.abs(ny - start.ny) > 1)) {
-      snapshot();
-      moved = true;
+    for (const item of dragState.nodes) {
+      let nx = Math.round(item.nx + (ev.clientX - start.x) / view.zoom);
+      let ny = Math.round(item.ny + (ev.clientY - start.y) / view.zoom);
+      if (snapToGrid) { nx = Math.round(nx / 20) * 20; ny = Math.round(ny / 20) * 20; }
+      if (!moved && (Math.abs(nx - item.nx) > 1 || Math.abs(ny - item.ny) > 1)) {
+        snapshot();
+        moved = true;
+      }
+      item.node.x = nx;
+      item.node.y = ny;
     }
-    node.x = nx;
-    node.y = ny;
     if (!dragFrame) dragFrame = requestAnimationFrame(paint);
   };
   const up = () => {
     document.removeEventListener('pointermove', move);
     document.removeEventListener('pointerup', up);
     if (dragFrame) { cancelAnimationFrame(dragFrame); dragFrame = 0; }
-    nodeEl.classList.remove('dragging');
-    nodeEl.style.left = `${node.x}px`;
-    nodeEl.style.top = `${node.y}px`;
-    nodeEl.style.transform = '';
+    if (!dragState) return;
+    for (const item of dragState.nodes) {
+      item.el.classList.remove('dragging');
+      item.el.style.left = `${item.node.x}px`;
+      item.el.style.top = `${item.node.y}px`;
+      item.el.style.transform = '';
+    }
     if (moved) {
-      updateNodeEdges(node.id);
       renderEdges();
       scheduleMinimap();
       markDirty();
+      renderInspector();
     }
     dragState = null;
   };
@@ -884,6 +1008,7 @@ function startPan(e) {
   if (connecting) cancelConnection();
   if (e.button !== 0 && e.button !== 1) return;
   if (e.target.closest('.flow-node, .flow-pin, .flow-edges path, .flow-minimap, .flow-canvas-hud, .flow-btn')) return;
+  if (e.shiftKey && e.button === 0) { startBoxSelect(e); return; }
   e.preventDefault();
   wrap.classList.add('panning');
   const start = { x: e.clientX, y: e.clientY, vx: view.x, vy: view.y };
@@ -960,10 +1085,51 @@ function parsePinValue(raw, type) {
   try { return JSON.parse(text); } catch { return text; }
 }
 
+function previewHtml(def, node) {
+  const c = node?.config || {};
+  if (!/(embed|button|select|modal|text-input|component-row|component-v2)/.test(def.type)) return '';
+  if (def.type.includes('embed')) {
+    const fields = Array.isArray(c.fields) ? c.fields : [];
+    return `<div class="fi-preview"><div class="embed-card" style="border-left-color:${safeColor(c.color || '#6366f1')}"><b>${esc(c.title || 'Embed title')}</b><p>${esc(c.description || 'Embed description')}</p>${fields.length ? `<div class="embed-fields">${fields.slice(0, 6).map((field) => `<div><b>${esc(field.name || 'Field')}</b><p>${esc(field.value || '')}</p></div>`).join('')}</div>` : ''}${c.footer ? `<p style="margin-top:6px;color:#7d7d88">${esc(c.footer)}</p>` : ''}</div></div>`;
+  }
+  if (def.type.includes('button')) {
+    const colors = { Primary: '#5865f2', Secondary: '#4e5058', Success: '#248046', Danger: '#da373c', Link: '#4e5058' };
+    return `<div class="fi-preview"><span class="preview-btn" style="background:${colors[c.style] || colors.Primary}">${esc(c.emoji || '')} ${esc(c.label || 'Button')}</span>${c.disabled ? '<div class="fi-help">Disabled</div>' : ''}</div>`;
+  }
+  if (def.type.includes('select')) {
+    const options = Array.isArray(c.options) ? c.options : [];
+    return `<div class="fi-preview"><div class="preview-select">${esc(c.placeholder || 'Choose…')}<div style="margin-top:4px;color:#7d7d88">${options.slice(0, 4).map((option) => esc(option.label || option.value || 'Option')).join(' · ') || 'No options'}</div></div></div>`;
+  }
+  if (def.type.includes('modal')) {
+    const inputs = Array.isArray(c.inputs) ? c.inputs : [];
+    return `<div class="fi-preview"><div class="embed-card"><b>${esc(c.title || 'Modal title')}</b>${inputs.slice(0, 4).map((input) => `<p style="margin-top:4px">▭ ${esc(input.label || 'Input')} · ${esc(input.style || 'Short')}</p>`).join('')}</div></div>`;
+  }
+  if (def.type.includes('text-input')) {
+    return `<div class="fi-preview"><div class="embed-card"><b>${esc(c.label || 'Input')}${c.required !== false ? ' *' : ''}</b><p style="border:1px solid rgba(255,255,255,.16);border-radius:3px;padding:4px;margin-top:4px">${esc(c.value || c.placeholder || '')}</p></div></div>`;
+  }
+  return '';
+}
+
+function multiSelectionHtml() {
+  if (selection.size < 2) return '';
+  const names = selectedNodes().slice(0, 8).map((node) => `<span class="fi-chip">${esc(defOf(node)?.title || node.type)}</span>`).join('');
+  return `<div class="fi-section"><b>${selection.size} nodes selected</b><div class="fi-chiprow">${names}</div>
+    <div class="fi-align" style="margin-top:6px">
+      <button class="flow-btn mini" type="button" data-align="left">Left</button>
+      <button class="flow-btn mini" type="button" data-align="right">Right</button>
+      <button class="flow-btn mini" type="button" data-align="top">Top</button>
+      <button class="flow-btn mini" type="button" data-align="bottom">Bottom</button>
+      <button class="flow-btn mini" type="button" data-distribute="h">Distribute H</button>
+      <button class="flow-btn mini" type="button" data-distribute="v">Distribute V</button>
+    </div></div>`;
+}
+
 function renderInspector() {
   if (!fiBody) return;
   if (inspectorTab === 'node' && !selectedNodeId && !selectedEdgeId) inspectorTab = 'script';
   document.querySelectorAll('.fi-tab').forEach((tab) => tab.classList.toggle('on', tab.dataset.fi === inspectorTab));
+  if (inspectorTab === 'docs') return renderDocsInspector();
+  if (inspectorTab === 'variables') return renderVariablesInspector();
   if (inspectorTab === 'project') return renderProjectInspector();
   if (inspectorTab === 'script') return renderScriptInspector();
   if (selectedNodeId) {
@@ -971,14 +1137,29 @@ function renderInspector() {
     const def = defOf(node);
     if (node && def) {
             const edgesInto = new Map((activeScript()?.graph.edges || []).filter((e) => e.to.node === node.id).map((e) => [e.to.pin, e]));
-      const inputs = (def.inputs || []).filter((pin) => pin.kind !== 'exec');
+      const pins = nodePins(node);
+      const inputs = (pins.inputs || []).filter((pin) => pin.kind !== 'exec');
       const fieldKeys = new Set((def.fields || []).map((f) => f.key));
       const inputFields = inputs.map((pin) => pinValueRow(node, pin, edgesInto.get(pin.id), fieldKeys.has(pin.id))).join('');
+      const doc = docsFor(def);
+      const meta = [
+        ...(doc.permissions || []).map((permission) => `<span class="fi-chip fi-perm">${esc(permission)}</span>`),
+        ...(doc.intents || []).map((intent) => `<span class="fi-chip">${esc(intent)}</span>`),
+      ].join('');
+      const upstream = edgesInto.get('object') || edgesInto.get('input');
+      const upstreamType = upstream ? (nodePins(nodeById(upstream.from.node)).outputs.find((pin) => pin.id === upstream.from.pin)?.type || 'any') : '';
+      const suggestions = knownPropertiesFor(upstreamType || 'any');
       fiBody.innerHTML = `<div class="fi-node-title"><span class="fn-ico" style="background:${safeColor(def.color)}22;color:${safeColor(def.color)}">${nodeIcon(def)}</span><div><b>${esc(def.title)}</b><small>${esc(def.category)} · ${esc(node.id)}</small></div></div>
         <p class="fi-desc">${esc(def.description || 'No description for this node.')}</p>
+        ${meta ? `<div class="fi-doc-meta">${meta}</div>` : ''}
+        ${multiSelectionHtml()}
         ${inputFields ? `<div class="fi-section"><b>Inputs</b>${inputFields}</div>` : ''}
         <div class="fi-section"><b>Configuration</b>${(def.fields || []).filter((f) => !f.hidden).map((f) => fieldHtml(f, node.config?.[f.key], 'node', node.id)).join('') || '<div class="fi-empty">This node has no configurable fields.</div>'}</div>
-        <div class="fi-actions"><button class="flow-btn mini" type="button" id="fi-duplicate">Duplicate</button><button class="flow-btn mini" type="button" id="fi-disconnect">Disconnect</button><button class="flow-btn mini" type="button" id="fi-delete" style="color:#fb7185">Delete</button></div>`;
+        ${previewHtml(def, node)}
+        ${doc.examples?.length ? `<div class="fi-section"><b>Example</b><div class="fi-help">${esc(doc.examples[0])}</div></div>` : ''}
+        ${doc.errors?.length ? `<div class="fi-section"><b>Errors</b><div class="fi-help">${doc.errors.map(esc).join('<br>')}</div></div>` : ''}
+        <div class="fi-actions"><button class="flow-btn mini" type="button" id="fi-duplicate">Duplicate</button><button class="flow-btn mini" type="button" id="fi-disconnect">Disconnect</button><button class="flow-btn mini" type="button" id="fi-delete" style="color:#fb7185">Delete</button></div>
+        <datalist id="flow-path-suggest">${suggestions.map((item) => `<option value="${esc(item)}"></option>`).join('')}</datalist>`;
       $('fi-delete')?.addEventListener('click', deleteSelectedNode);
       $('fi-duplicate')?.addEventListener('click', duplicateSelectedNode);
       $('fi-disconnect')?.addEventListener('click', () => {
@@ -988,9 +1169,11 @@ function renderInspector() {
         s.graph.edges = s.graph.edges.filter((e) => e.from.node !== node.id && e.to.node !== node.id);
         commit();
       });
+      const pathInput = fiBody.querySelector('[data-field-key="path"]');
+      if (pathInput && suggestions.length) pathInput.setAttribute('list', 'flow-path-suggest');
       return;
     }
-    selectedNodeId = null;
+    setSelection([]);
   }
   if (selectedEdgeId) {
     const script = activeScript();
@@ -1019,6 +1202,9 @@ function renderScriptInspector() {
   const s = activeScript();
   if (!s) { fiBody.innerHTML = '<div class="fi-empty">Create a script to begin.</div>'; return; }
   const isCommand = s.type === 'command';
+  const fnRefs = s.type === 'function'
+    ? content.scripts.flatMap((script) => script.graph.nodes.filter((node) => node.type === 'function-call' && node.config?.name === s.name).map((node) => ({ script, node })))
+    : [];
   const eventOptions = [...Object.keys(EVENTS), 'raw', 'custom'];
   fiBody.innerHTML = `<div class="fi-node-title"><span class="fn-ico">${scriptIcon(s)}</span><div><b>${esc(s.name)}</b><small>${esc(s.type)} · ${esc(s.id)}</small></div></div>
     <div class="fi-section"><b>Script</b>
@@ -1038,12 +1224,88 @@ function renderScriptInspector() {
       ${fieldHtml({ key: 'command.cooldown', label: 'Cooldown (seconds)', type: 'number' }, s.command?.cooldown || 0, 'script', s.id)}
       ${fieldHtml({ key: 'command.permissions', label: 'Default permissions', type: 'json' }, s.command?.permissions || [], 'script', s.id)}
     </div>` : ''}
+    ${s.type === 'function' ? `<div class="fi-section"><b>Function</b>
+      ${fieldHtml({ key: 'params', label: 'Parameters [{name,type,required}]', type: 'json', rows: 4 }, s.params || [], 'script', s.id)}
+      ${fieldHtml({ key: 'returns', label: 'Return type', type: 'text' }, s.returns || 'any', 'script', s.id)}
+      <div class="fi-help">Function Entry exposes each parameter as an output pin. Use Return to send a value back.</div>
+      <div class="fi-chiprow"><span class="fi-chip">${fnRefs.length} reference${fnRefs.length === 1 ? '' : 's'}</span>${fnRefs.length ? '<button class="flow-btn mini" type="button" id="fi-find-refs">Find</button>' : ''}</div>
+    </div>` : ''}
     <div class="fi-section"><b>Exports</b>
       ${fieldHtml({ key: 'exports.variables', label: 'Variables (comma separated)', type: 'text' }, (s.exports?.variables || []).join(', '), 'script', s.id)}
       ${fieldHtml({ key: 'exports.functions', label: 'Functions (comma separated)', type: 'text' }, (s.exports?.functions || []).join(', '), 'script', s.id)}
       ${fieldHtml({ key: 'imports', label: 'Imported script ids', type: 'text' }, (s.imports || []).join(', '), 'script', s.id)}
     </div>
-    <div class="fi-section"><b>Graph</b><div class="fi-chiprow"><span class="fi-chip">${s.graph.nodes.length} nodes</span><span class="fi-chip">${s.graph.edges.length} connections</span><span class="fi-chip">${s.type === 'event' ? 'event entry' : s.type === 'command' ? 'command entry' : 'main entry'}</span></div></div>`;
+    <div class="fi-section"><b>Graph</b><div class="fi-chiprow"><span class="fi-chip">${s.graph.nodes.length} nodes</span><span class="fi-chip">${s.graph.edges.length} connections</span><span class="fi-chip">${s.type === 'event' ? 'event entry' : s.type === 'command' ? 'command entry' : s.type === 'function' ? 'function entry' : 'main entry'}</span></div></div>`;
+  $('fi-find-refs')?.addEventListener('click', () => {
+    const first = fnRefs[0];
+    if (!first) return;
+    activeScriptId = first.script.id;
+    setSelection([first.node.id]);
+    inspectorTab = 'node';
+    renderAll();
+    centerOnNode(first.node);
+  });
+}
+
+let docsQuery = '';
+let docsSelectedType = '';
+
+function renderDocsInspector() {
+  const defs = NODE_LIBRARY.filter((def) => !def.hidden);
+  const list = searchNodeDefs(docsQuery, { limit: 40, defs });
+  const current = nodeDefForType(docsSelectedType) || list[0] || null;
+  if (current && !docsSelectedType) docsSelectedType = current.type;
+  fiBody.innerHTML = `<div class="fi-section"><b>Node documentation</b>
+    <div class="fi-field"><input type="search" id="fi-docs-search" value="${esc(docsQuery)}" placeholder="Search every node…" /></div>
+    <div class="fi-chiprow" style="max-height:150px;overflow:auto;display:block">${list.map((def) => `<button class="fi-chip ${current && def.type === current.type ? 'on' : ''}" type="button" data-doc-node="${esc(def.type)}" style="margin:2px 3px 2px 0">${esc(def.title)}</button>`).join('') || '<div class="fi-empty">No matches.</div>'}</div>
+    </div>
+    <div class="library-doc" id="fi-doc-body">${current ? docsHtml(current) : ''}</div>`;
+  $('fi-docs-search')?.addEventListener('input', (event) => {
+    docsQuery = event.target.value;
+    renderDocsInspector();
+    $('fi-docs-search')?.focus();
+  });
+  fiBody.querySelectorAll('[data-doc-node]').forEach((btn) => btn.addEventListener('click', () => {
+    docsSelectedType = btn.dataset.docNode;
+    renderDocsInspector();
+  }));
+}
+
+function collectVariables(script) {
+  const rows = [];
+  const seen = new Set();
+  for (const node of script.graph.nodes || []) {
+    const def = defOf(node);
+    if (!def) continue;
+    const key = node.config?.name;
+    if (!key) continue;
+    if (!['variable-get', 'variable-set', 'variable-declare', 'variable-delete', 'variable-increment', 'variable-decrement', 'global-set', 'use-from-main'].includes(def.type)) continue;
+    const scope = node.config?.scope || (def.type === 'global-set' ? 'global' : def.type === 'use-from-main' ? 'main' : 'flow');
+    const id = `${scope}:${key}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    rows.push({ name: key, scope, node });
+  }
+  return rows;
+}
+
+function renderVariablesInspector() {
+  const script = activeScript();
+  if (!script) { fiBody.innerHTML = '<div class="fi-empty">No script selected.</div>'; return; }
+  const rows = collectVariables(script);
+  const simVars = simLast?.vars || {};
+  fiBody.innerHTML = `<div class="fi-node-title"><span class="fn-ico">${window.CascadeIcons?.svg('braces') || '{}'}</span><div><b>Variable inspector</b><small>${rows.length} reference${rows.length === 1 ? '' : 's'} in this flow</small></div></div>
+    <p class="fi-desc">Variables are resolved at runtime. Values from the last simulation appear beside each name.</p>
+    <div class="fi-section">${rows.length ? rows.map((row) => {
+      const simValue = row.scope === 'flow' ? simVars[row.name] : simVars[`global:${row.name}`];
+      return `<div class="fi-var-row" data-var-node="${esc(row.node.id)}"><span><code>${esc(row.name)}</code><div class="fi-var-scope">${esc(row.scope)}</div></span><span>${simValue === undefined ? '<span class="fi-var-scope">—</span>' : esc(JSON.stringify(simValue))}</span></div>`;
+    }).join('') : '<div class="fi-empty-note">No variable nodes in this flow yet. Add Get Variable or Set Variable from the node library.</div>'}</div>
+    <div class="fi-section"><b>Scopes</b><div class="fi-empty-note">flow · event · global · persistent · user · guild. Persistent scopes are stored in the configured database.</div></div>`;
+  fiBody.querySelectorAll('[data-var-node]').forEach((row) => row.addEventListener('click', () => {
+    setSelection([row.dataset.varNode]);
+    inspectorTab = 'node';
+    renderAll();
+  }));
 }
 
 function renderProjectInspector() {
@@ -1145,7 +1407,20 @@ function onInspectorChange(e) {
     } else if (key === 'enabled') {
       s.enabled = !!value;
       renderExplorer();
-    } else s[key] = value;
+    } else {
+      if (key === 'name' && s.type === 'function' && value && s.name !== value) {
+        // Renaming a function updates every Call Function node so references do
+        // not silently break.
+        for (const script of content.scripts) {
+          for (const node of script.graph.nodes) {
+            if (node.type === 'function-call' && node.config?.name === s.name) node.config.name = value;
+          }
+        }
+      }
+      s[key] = value;
+      if (key === 'params' || key === 'returns' || key === 'type') renderNodes();
+      renderFlowTabs();
+    }
     markDirty();
   } else if (scope === 'project') {
     if (key.startsWith('database.')) {
@@ -1166,10 +1441,12 @@ function deleteSelectedNode() {
   if (READONLY || !selectedNodeId) return;
   const s = activeScript();
   if (!s) return;
+  const ids = new Set(selectedNodes().map((node) => node.id));
+  if (!ids.size) return;
   snapshot();
-  s.graph.nodes = s.graph.nodes.filter((n) => n.id !== selectedNodeId);
-  s.graph.edges = s.graph.edges.filter((e) => e.from.node !== selectedNodeId && e.to.node !== selectedNodeId);
-  selectedNodeId = null;
+  s.graph.nodes = s.graph.nodes.filter((n) => !ids.has(n.id));
+  s.graph.edges = s.graph.edges.filter((e) => !ids.has(e.from.node) && !ids.has(e.to.node));
+  setSelection([]);
   inspectorTab = 'script';
   $('flow-shell')?.classList.remove('has-inspector');
   renderAll();
@@ -1179,15 +1456,74 @@ function deleteSelectedNode() {
 function duplicateSelectedNode() {
   if (READONLY || !selectedNodeId) return;
   const s = activeScript();
-  const source = nodeById(selectedNodeId);
-  if (!s || !source) return;
+  const sources = selectedNodes();
+  if (!s || !sources.length) return;
   snapshot();
-  const copy = JSON.parse(JSON.stringify(source));
-  copy.id = flowId('n');
-  copy.x = (Number(source.x) || 0) + 26;
-  copy.y = (Number(source.y) || 0) + 26;
-  s.graph.nodes.push(copy);
-  selectedNodeId = copy.id;
+  const idMap = new Map();
+  const copies = sources.map((source) => {
+    const copy = JSON.parse(JSON.stringify(source));
+    copy.id = flowId('n');
+    copy.x = (Number(source.x) || 0) + 26;
+    copy.y = (Number(source.y) || 0) + 26;
+    idMap.set(source.id, copy.id);
+    return copy;
+  });
+  s.graph.nodes.push(...copies);
+  // Keep connections that live entirely inside the copied selection.
+  for (const edge of s.graph.edges) {
+    if (idMap.has(edge.from.node) && idMap.has(edge.to.node)) {
+      s.graph.edges.push({ ...edge, id: flowId('w'), from: { node: idMap.get(edge.from.node), pin: edge.from.pin }, to: { node: idMap.get(edge.to.node), pin: edge.to.pin } });
+    }
+  }
+  setSelection(copies.map((copy) => copy.id));
+  renderAll();
+  markDirty();
+}
+
+function copySelection(cut = false) {
+  const s = activeScript();
+  const nodes = selectedNodes();
+  if (!s || !nodes.length) return false;
+  const ids = new Set(nodes.map((node) => node.id));
+  clipboard = {
+    nodes: JSON.parse(JSON.stringify(nodes)),
+    edges: JSON.parse(JSON.stringify(s.graph.edges.filter((edge) => ids.has(edge.from.node) && ids.has(edge.to.node)))),
+  };
+  if (cut && !READONLY) {
+    snapshot();
+    s.graph.nodes = s.graph.nodes.filter((node) => !ids.has(node.id));
+    s.graph.edges = s.graph.edges.filter((edge) => !ids.has(edge.from.node) && !ids.has(edge.to.node));
+    setSelection([]);
+    renderAll();
+    markDirty();
+  }
+  toast(`${nodes.length} node${nodes.length === 1 ? '' : 's'} ${cut ? 'cut' : 'copied'}`);
+  return true;
+}
+
+function pasteClipboard(position = null) {
+  if (READONLY || !clipboard?.nodes?.length) return;
+  const s = activeScript();
+  if (!s) return;
+  snapshot();
+  const center = position || screenToWorld(wrap.getBoundingClientRect().left + 240, wrap.getBoundingClientRect().top + 180);
+  const minX = Math.min(...clipboard.nodes.map((node) => Number(node.x) || 0));
+  const minY = Math.min(...clipboard.nodes.map((node) => Number(node.y) || 0));
+  const idMap = new Map();
+  const copies = clipboard.nodes.map((source) => {
+    const copy = JSON.parse(JSON.stringify(source));
+    copy.id = flowId('n');
+    copy.x = Math.round(center.x + ((Number(source.x) || 0) - minX));
+    copy.y = Math.round(center.y + ((Number(source.y) || 0) - minY));
+    idMap.set(source.id, copy.id);
+    return copy;
+  });
+  s.graph.nodes.push(...copies);
+  for (const edge of clipboard.edges || []) {
+    if (!idMap.has(edge.from.node) || !idMap.has(edge.to.node)) continue;
+    s.graph.edges.push({ ...edge, id: flowId('w'), from: { node: idMap.get(edge.from.node), pin: edge.from.pin }, to: { node: idMap.get(edge.to.node), pin: edge.to.pin } });
+  }
+  setSelection(copies.map((copy) => copy.id));
   renderAll();
   markDirty();
 }
@@ -1204,32 +1540,104 @@ function closeDialog(id) {
 
 let libraryCategory = 'All';
 let libraryQuery = '';
+let libraryCompatible = null;
+
+function defAcceptsPending(def, pending) {
+  if (!pending) return true;
+  const pins = pinsFor({ type: def.type, config: {} }, { defOf: (node) => nodeDefForType(node?.type), scripts: content.scripts });
+  const list = pending.side === 'out' ? pins.inputs : pins.outputs;
+  return list.some((pin) => pin.kind === (pending.kind || 'data') && compatible(pending.type, pin.type));
+}
+
+function nodeDefForType(type) {
+  return customDefs.get(type) || NODE_BY_TYPE.get(type) || null;
+}
+
+function docsHtml(def) {
+  const doc = docsFor(def);
+  if (!doc) return '<div class="fi-empty">No documentation.</div>';
+  const pins = (title, list) => list.length
+    ? `<div class="doc-section"><b>${title}</b>${list.filter((pin) => pin.id !== 'exec' && pin.id !== 'next').map((pin) => `<div class="doc-pin"><span>${esc(pin.label || pin.id)}${pin.required ? ' *' : ''}</span><em>${esc(typeLabel(pin.type))}</em></div>`).join('') || '<div class="doc-pin"><span>Execution</span><em>control</em></div>'}</div>`
+    : '';
+  return `<h4>${esc(doc.title)}</h4><span class="doc-cat">${esc(doc.category)}</span>
+    <p>${esc(doc.description || 'No description yet.')}</p>
+    ${pins('Inputs', doc.inputs)}
+    ${pins('Outputs', doc.outputs)}
+    ${doc.fields.length ? `<div class="doc-section"><b>Configuration</b>${doc.fields.map((field) => `<div class="doc-pin"><span>${esc(field.label)}${field.required ? ' *' : ''}</span><em>${esc(field.type)}</em></div>`).join('')}</div>` : ''}
+    ${doc.permissions.length ? `<div class="doc-section"><b>Permissions</b><div class="doc-warn">${doc.permissions.map(esc).join(', ')}</div></div>` : ''}
+    ${doc.intents.length ? `<div class="doc-section"><b>Intents</b><div>${doc.intents.map(esc).join(', ')}</div></div>` : ''}
+    ${doc.examples.length ? `<div class="doc-section"><b>Examples</b><ul>${doc.examples.map((item) => `<li>${esc(item)}</li>`).join('')}</ul></div>` : ''}
+    ${doc.errors.length ? `<div class="doc-section"><b>Errors</b><ul>${doc.errors.map((item) => `<li>${esc(item)}</li>`).join('')}</ul></div>` : ''}
+    ${doc.aliases.length ? `<div class="doc-section"><b>Search aliases</b><div>${doc.aliases.slice(0, 12).map(esc).join(' · ')}</div></div>` : ''}`;
+}
+
+function openLibrary(options = {}) {
+  libraryCompatible = options.compatibleWith || null;
+  libraryCategory = 'All';
+  libraryQuery = '';
+  if ($('library-search')) $('library-search').value = '';
+  const head = document.querySelector('#flow-library .fd-head p');
+  if (head) head.textContent = libraryCompatible
+    ? `Showing nodes that can accept a ${typeLabel(libraryCompatible.type)} ${libraryCompatible.kind === 'exec' ? 'execution' : 'data'} pin. Pick one to add and connect.`
+    : 'Typed nodes for Discord, data, AI, databases, HTTP and Lavalink. Click one to add it to the canvas.';
+  renderLibrary();
+  openDialog('flow-library');
+  setTimeout(() => $('library-search')?.focus(), 30);
+}
+
+function libraryDocs(def) {
+  const host = $('library-doc');
+  if (host) host.innerHTML = docsHtml(def);
+}
+
 function renderLibrary() {
   const cats = $('library-cats');
   const results = $('library-results');
   if (!cats || !results) return;
-  const allNodes = [...NODE_LIBRARY, ...customDefs.values()];
-  const categories = [...NODE_CATEGORIES, ...(customDefs.size ? ['Custom'] : [])];
-  const counts = Object.fromEntries(categories.map((c) => [c, allNodes.filter((n) => n.category === c).length]));
-  cats.innerHTML = ['All', ...categories].map((c) => `<button class="library-cat ${libraryCategory === c ? 'on' : ''}" type="button" data-library-cat="${esc(c)}">${esc(c)}<span>${c === 'All' ? allNodes.length : counts[c] || 0}</span></button>`).join('');
-  const q = libraryQuery.toLowerCase();
-  const list = allNodes.filter((n) => (libraryCategory === 'All' || n.category === libraryCategory)
-    && (!q || `${n.title} ${n.type} ${n.category} ${n.description}`.toLowerCase().includes(q)));
-  results.innerHTML = list.slice(0, 120).map((n) => `<button class="library-node" type="button" data-library-node="${esc(n.type)}" style="--node-color:${safeColor(n.color)}"><b>${esc(n.title)}</b><small>${esc(n.description || n.category)}</small><em>${esc(n.category)} · ${esc(n.type)}</em></button>`).join('') || '<div class="fi-empty">No nodes match that search.</div>';
+  const allNodes = [...NODE_LIBRARY, ...customDefs.values()].filter((n) => !n.hidden && !n.deprecated);
+  const pool = libraryCompatible ? allNodes.filter((def) => defAcceptsPending(def, libraryCompatible)) : allNodes;
+  const categories = ['All', ...new Set(pool.map((n) => n.category))];
+  const counts = Object.fromEntries(categories.map((c) => [c, c === 'All' ? pool.length : pool.filter((n) => n.category === c).length]));
+  cats.innerHTML = categories.map((c) => `<button class="library-cat ${libraryCategory === c ? 'on' : ''}" type="button" data-library-cat="${esc(c)}">${esc(c)}<span>${counts[c] || 0}</span></button>`).join('');
+
+  const q = libraryQuery.trim();
+  const matched = searchNodeDefs(q, { limit: 200, category: libraryCategory, defs: pool });
+  const row = (n) => `<div class="library-node ${favorites.has(n.type) ? 'fav' : ''}" role="button" tabindex="0" data-library-node="${esc(n.type)}" style="--node-color:${safeColor(n.color)}"><b>${esc(n.title)}</b><small>${esc(n.description || n.category)}</small><em>${esc(n.category)} · ${esc(n.type)}</em><span class="aliases">${esc(nodeAliases(n).slice(0, 4).join(' · '))}</span><button class="fav-btn ${favorites.has(n.type) ? 'on' : ''}" type="button" data-fav-node="${esc(n.type)}" title="Favourite">★</button></div>`;
+  const recent = recentNodes.map((type) => nodeDefForType(type)).filter((def) => def && !def.hidden && pool.includes(def));
+  const favoritesList = [...favorites].map((type) => nodeDefForType(type)).filter((def) => def && !def.hidden && pool.includes(def));
+  let html = '';
+  if (!q && libraryCategory === 'All' && favoritesList.length) html += `<div class="library-section-label">Favourites</div>${favoritesList.map(row).join('')}`;
+  if (!q && libraryCategory === 'All' && recent.length) html += `<div class="library-section-label">Recently used</div>${recent.map(row).join('')}`;
+  html += matched.map(row).join('');
+  results.innerHTML = html || '<div class="fi-empty">No nodes match that search. Try “bot id”, “send message”, “property” or “json”.</div>';
   cats.querySelectorAll('[data-library-cat]').forEach((btn) => btn.addEventListener('click', () => { libraryCategory = btn.dataset.libraryCat; renderLibrary(); }));
-  results.querySelectorAll('[data-library-node]').forEach((btn) => btn.addEventListener('click', () => {
-    addNode(btn.dataset.libraryNode);
-    closeDialog('flow-library');
+  results.querySelectorAll('[data-library-node]').forEach((btn) => btn.addEventListener('mouseenter', () => libraryDocs(nodeDefForType(btn.dataset.libraryNode))));
+  results.querySelectorAll('[data-library-node]').forEach((btn) => btn.addEventListener('focus', () => libraryDocs(nodeDefForType(btn.dataset.libraryNode))));
+  results.querySelectorAll('[data-library-node]').forEach((btn) => {
+    const add = (event) => {
+      if (event.target.closest('[data-fav-node]')) return;
+      addNode(btn.dataset.libraryNode);
+      closeDialog('flow-library');
+    };
+    btn.addEventListener('click', add);
+    btn.addEventListener('keydown', (event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); add(event); } });
+  });
+  results.querySelectorAll('[data-fav-node]').forEach((btn) => btn.addEventListener('click', (event) => {
+    event.stopPropagation();
+    toggleFavorite(btn.dataset.favNode);
+    renderLibrary();
   }));
+  const first = results.querySelector('[data-library-node]');
+  if (first) libraryDocs(nodeDefForType(first.dataset.libraryNode));
 }
 
-function addNode(type) {
+function addNode(type, position = null) {
   const s = activeScript();
   const def = defOf({ type });
   if (!s || !def || READONLY) return;
   snapshot();
   const r = wrap.getBoundingClientRect();
-  const center = screenToWorld(r.left + r.width / 2, r.top + r.height / 2);
+  const center = position || screenToWorld(r.left + r.width / 2, r.top + r.height / 2);
   const existing = s.graph.nodes.filter((n) => !['comment', 'group'].includes(defOf(n)?.special));
   // A library click has no cursor position. Put the node beside the current
   // graph instead of on top of it, keeping the whole graph discoverable.
@@ -1239,10 +1647,12 @@ function addNode(type) {
     ? { id: flowId('n'), type, x: Math.round(maxX + 60), y: Math.round(minY), config: {} }
     : { id: flowId('n'), type, x: Math.round(center.x - 110), y: Math.round(center.y - 80), config: {} };
   s.graph.nodes.push(node);
-  selectedNodeId = node.id;
+  setSelection([node.id]);
   selectedEdgeId = null;
   inspectorTab = 'node';
+  rememberRecent(type);
   renderAll();
+  if (pendingConnection) connectPendingTo(node);
   const viewport = wrap.getBoundingClientRect();
   const screenX = (node.x + 110) * view.zoom + view.x;
   const screenY = (node.y + 80) * view.zoom + view.y;
@@ -1253,6 +1663,31 @@ function addNode(type) {
   }
   $('flow-shell')?.classList.add('has-inspector');
   markDirty();
+}
+
+/** Complete a port-drag search by connecting the new node to the pending pin. */
+function connectPendingTo(node) {
+  const pending = pendingConnection;
+  if (!pending) return;
+  pendingConnection = null;
+  const script = activeScript();
+  const sourceNode = nodeById(pending.nodeId);
+  if (!script || !sourceNode) return;
+  const pins = nodePins(node);
+  const candidates = (pending.side === 'out' ? pins.inputs : pins.outputs)
+    .filter((pin) => pin.kind === (pending.kind || 'data') && compatible(pending.type, pin.type));
+  const pin = candidates[0];
+  if (!pin) { toast('That node has no compatible pin', true); return; }
+  const from = pending.side === 'out'
+    ? { node: pending.nodeId, pin: pending.pinId }
+    : { node: node.id, pin: pin.id };
+  const to = pending.side === 'out'
+    ? { node: node.id, pin: pin.id }
+    : { node: pending.nodeId, pin: pending.pinId };
+  script.graph.edges = script.graph.edges.filter((edge) => !(edge.to.node === to.node && edge.to.pin === to.pin));
+  script.graph.edges.push({ id: flowId('w'), from, to, kind: pending.kind === 'exec' ? 'exec' : 'data' });
+  renderAll();
+  toast(`Connected to ${defOf(node)?.title || node.type}`);
 }
 
 /* ------------------------------------------------------------------ compiler */
@@ -1310,11 +1745,11 @@ function renderProblems(diagnostics) {
     const d = diagnostics[Number(row.dataset.problem)];
     if (d?.scriptId) {
       activeScriptId = d.scriptId;
-      selectedNodeId = d.nodeId || null;
+      setSelection(d.nodeId ? [d.nodeId] : []);
       selectedEdgeId = null;
       renderAll();
     } else if (d?.nodeId && nodeById(d.nodeId)) {
-      selectedNodeId = d.nodeId;
+      setSelection([d.nodeId]);
       renderAll();
     }
     document.querySelector('[data-fb="problems"]')?.click();
@@ -1382,7 +1817,7 @@ function simArgs(script, node, ctx, vars, stack) {
   const def = defOf(node);
   const args = {};
   for (const field of def?.fields || []) args[field.key] = node.config?.[field.key] !== undefined ? node.config[field.key] : field.default;
-  for (const pin of def?.inputs?.filter((p) => p.kind !== 'exec') || []) {
+  for (const pin of (nodePins(node).inputs || []).filter((p) => p.kind !== 'exec')) {
     const edge = dataEdge(script, node.id, pin.id);
     if (edge) {
       const src = nodeById(edge.from.node);
@@ -1470,7 +1905,59 @@ function evalData(script, node, ctx, vars, stack = new Set()) {
     case 'type-convert': out = { value: a.to === 'number' ? Number(a.input) : a.to === 'boolean' ? !!a.input : a.to === 'json' ? (() => { try { return JSON.parse(a.input); } catch { return null; } })() : String(a.input ?? '') }; break;
     case 'validate': out = { valid: a.input !== undefined && a.input !== null && String(a.input).length > 0, value: a.input }; break;
     case 'cache': out = { value: a.value }; break;
-    case 'variable-get': out = { value: a.scope === 'global' ? ctx.globals?.[a.name] : vars[a.name] }; break;
+    case 'variable-get': out = { value: a.scope === 'global' ? ctx.globals?.[a.name] : vars[a.name], found: (a.scope === 'global' ? ctx.globals?.[a.name] : vars[a.name]) !== undefined }; break;
+    case 'variable-set': {
+      const previous = a.scope === 'global' ? ctx.globals?.[a.name] : vars[a.name];
+      if (a.scope === 'global') ctx.globals[a.name] = a.value; else vars[a.name] = a.value;
+      out = { value: a.value, oldValue: previous };
+      break;
+    }
+    case 'property-get': {
+      const object = a.object !== undefined ? a.object : a.input;
+      const readPath = (obj, path) => String(path || '').replace(/\?\./g, '.').split('.').filter(Boolean).reduce((value, key) => (value == null ? undefined : value[key.replace(/\(\)$/, '')]), obj);
+      const key = a.path || '';
+      const raw = key ? readPath(object, key) : object;
+      const value = raw === undefined && a.fallback !== undefined ? a.fallback : raw;
+      out = { value: value ?? null, found: raw !== undefined, isNull: value === null, isUndefined: value === undefined, type: value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value, destructured: {} };
+      break;
+    }
+    case 'logic-op': {
+      const x = a.a, y = a.b;
+      const empty = x === undefined || x === null || x === '' || (Array.isArray(x) && !x.length);
+      const result = a.operator === 'and' ? !!x && !!y : a.operator === 'or' ? !!x || !!y : a.operator === 'not' ? !x
+        : a.operator === 'xor' ? !!x !== !!y : a.operator === 'isNull' ? x === null : a.operator === 'isUndefined' ? x === undefined
+          : a.operator === 'isEmpty' ? empty : a.operator === 'exists' ? x !== undefined && x !== null
+            : a.operator === '===' ? x === y : a.operator === '!==' ? x !== y : a.operator === '!=' ? x != y
+              : a.operator === '>' ? x > y : a.operator === '>=' ? x >= y : a.operator === '<' ? x < y : a.operator === '<=' ? x <= y
+                : a.operator === 'contains' ? String(x ?? '').includes(String(y ?? '')) : a.operator === 'startsWith' ? String(x ?? '').startsWith(String(y ?? '')) : a.operator === 'endsWith' ? String(x ?? '').endsWith(String(y ?? '')) : x == y;
+      out = { value: !!result, type: Array.isArray(x) ? 'array' : x === null ? 'null' : typeof x };
+      break;
+    }
+    case 'string-builder': out = { value: String(a.template || '').replace(/\{([\w.$-]+)\}/g, (_, key) => String((a.vars && a.vars[key]) ?? a[key] ?? ctx.globals?.[key] ?? '')) }; break;
+    case 'bot-info': out = { id: 'bot', username: 'bot', avatar: '', user: ctx.client?.user, uptime: 0, latency: 0, guildCount: 1, applicationId: 'bot' }; break;
+    case 'bot-property': {
+      const values = { id: 'bot', username: 'bot', avatar: '', user: ctx.client?.user, uptime: 0, latency: 0, guildCount: 1, channelCount: 1, applicationId: 'bot', applicationName: 'bot', readyAt: new Date().toISOString(), tag: 'bot#0000' };
+      out = { value: values[a.property] ?? null };
+      break;
+    }
+    case 'user-get': out = { value: a.user?.[a.property] ?? null, id: a.user?.id, username: a.user?.username, displayName: a.user?.displayName || a.user?.username, avatarURL: '', isBot: !!a.user?.bot, createdAt: null }; break;
+    case 'guild-get': out = { value: a.guild?.[a.property] ?? a.guild?.name ?? null, id: a.guild?.id, name: a.guild?.name, icon: '', ownerId: a.guild?.ownerId, memberCount: a.guild?.memberCount, createdAt: null }; break;
+    case 'channel-get': out = { value: a.channel?.[a.property] ?? a.channel?.name ?? null, id: a.channel?.id, name: a.channel?.name, type: a.channel?.type, parentId: a.channel?.parentId }; break;
+    case 'member-get': out = { value: a.member?.[a.property] ?? a.member?.displayName ?? null, displayName: a.member?.displayName || a.member?.user?.username, nickname: a.member?.nickname, roles: [], joinedAt: null }; break;
+    case 'interaction-get': out = { value: a.interaction?.[a.property] ?? null, commandName: a.interaction?.commandName, customId: a.interaction?.customId, user: ctx.user, member: ctx.member, guild: ctx.guild, channel: ctx.channel }; break;
+    case 'object-op': {
+      const op = a.operation || 'get';
+      if (op === 'keys') out = { value: Object.keys(a.input || {}), found: true };
+      else if (op === 'values') out = { value: Object.values(a.input || {}), found: true };
+      else if (op === 'entries') out = { value: Object.entries(a.input || {}), found: true };
+      else if (op === 'stringify') out = { value: JSON.stringify(a.input), found: true };
+      else if (op === 'parse') { try { out = { value: JSON.parse(a.input), found: true }; } catch { out = { value: null, found: false }; } }
+      else if (op === 'merge') out = { value: { ...(a.input || {}), ...(a.merge || a.value || {}) }, found: true };
+      else if (op === 'clone') out = { value: JSON.parse(JSON.stringify(a.input || {})), found: true };
+      else out = { value: String(a.path || '').split('.').filter(Boolean).reduce((value, key) => (value == null ? value : value[key]), a.input), found: true };
+      break;
+    }
+    case 'embed-create': out = { embed: { title: a.title, description: a.description, color: a.color } }; break;
     case 'command-option': out = { value: ctx.options?.get?.(a.name) ?? a.fallback }; break;
     case 'use-from-main': out = { value: ctx.globals?.[a.name] }; break;
     case 'import-script': out = { value: a.scriptId }; break;
@@ -1728,14 +2215,160 @@ function autoLayout() {
   setTimeout(fitView, 30);
 }
 
+function startBoxSelect(e) {
+  if (READONLY) return;
+  e.preventDefault();
+  const host = wrap.getBoundingClientRect();
+  const start = { x: e.clientX - host.left, y: e.clientY - host.top };
+  const box = document.createElement('div');
+  box.className = 'flow-box-select';
+  wrap.append(box);
+  const move = (ev) => {
+    const x = ev.clientX - host.left; const y = ev.clientY - host.top;
+    const left = Math.min(start.x, x); const top = Math.min(start.y, y);
+    box.style.left = `${left}px`; box.style.top = `${top}px`;
+    box.style.width = `${Math.abs(x - start.x)}px`; box.style.height = `${Math.abs(y - start.y)}px`;
+  };
+  const up = (ev) => {
+    document.removeEventListener('pointermove', move);
+    document.removeEventListener('pointerup', up);
+    const x = ev.clientX - host.left; const y = ev.clientY - host.top;
+    const a = screenToWorld(host.left + Math.min(start.x, x), host.top + Math.min(start.y, y));
+    const b = screenToWorld(host.left + Math.max(start.x, x), host.top + Math.max(start.y, y));
+    const script = activeScript();
+    const hits = (script?.graph.nodes || []).filter((node) => {
+      if (defOf(node)?.special === 'comment') return false;
+      const nx = Number(node.x) || 0; const ny = Number(node.y) || 0;
+      const w = defOf(node)?.special === 'group' ? Number(node.config?.width) || 440 : defOf(node)?.width || 230;
+      return nx + w >= a.x && nx <= b.x && ny + 120 >= a.y && ny <= b.y;
+    }).map((node) => node.id);
+    box.remove();
+    setSelection(hits);
+    renderNodes(); renderInspector();
+  };
+  document.addEventListener('pointermove', move);
+  document.addEventListener('pointerup', up, { once: true });
+}
+
+function nodeSize(node) {
+  const def = defOf(node);
+  return { w: def?.special === 'group' ? Number(node.config?.width) || 440 : def?.width || 230, h: 120 };
+}
+
+function alignSelection(mode) {
+  const nodes = selectedNodes().filter((node) => !['comment', 'group'].includes(defOf(node)?.special));
+  if (nodes.length < 2 || READONLY) return;
+  snapshot();
+  const boxes = nodes.map((node) => ({ node, x: Number(node.x) || 0, y: Number(node.y) || 0, ...nodeSize(node) }));
+  if (mode === 'left') { const min = Math.min(...boxes.map((box) => box.x)); for (const box of boxes) box.node.x = min; }
+  else if (mode === 'right') { const max = Math.max(...boxes.map((box) => box.x + box.w)); for (const box of boxes) box.node.x = max - box.w; }
+  else if (mode === 'top') { const min = Math.min(...boxes.map((box) => box.y)); for (const box of boxes) box.node.y = min; }
+  else if (mode === 'bottom') { const max = Math.max(...boxes.map((box) => box.y + box.h)); for (const box of boxes) box.node.y = max - box.h; }
+  else if (mode === 'hcenter') { const center = (Math.min(...boxes.map((box) => box.x)) + Math.max(...boxes.map((box) => box.x + box.w))) / 2; for (const box of boxes) box.node.x = Math.round(center - box.w / 2); }
+  else if (mode === 'vcenter') { const center = (Math.min(...boxes.map((box) => box.y)) + Math.max(...boxes.map((box) => box.y + box.h))) / 2; for (const box of boxes) box.node.y = Math.round(center - box.h / 2); }
+  renderNodes(); renderEdges(); markDirty();
+}
+
+function distributeSelection(axis) {
+  const nodes = selectedNodes().filter((node) => !['comment', 'group'].includes(defOf(node)?.special));
+  if (nodes.length < 3 || READONLY) return;
+  snapshot();
+  const key = axis === 'h' ? 'x' : 'y';
+  const sizeKey = axis === 'h' ? 'w' : 'h';
+  const boxes = nodes.map((node) => ({ node, size: nodeSize(node)[sizeKey], value: Number(node[key]) || 0 })).sort((a, b) => a.value - b.value);
+  const first = boxes[0]; const last = boxes[boxes.length - 1];
+  const span = (last.value + last.size) - first.value;
+  const total = boxes.reduce((sum, box) => sum + box.size, 0);
+  const gap = (span - total) / (boxes.length - 1);
+  let cursor = first.value;
+  for (const box of boxes) {
+    box.node[key] = Math.round(cursor);
+    cursor += box.size + gap;
+  }
+  renderNodes(); renderEdges(); markDirty();
+}
+
+function toggleSnap() {
+  snapToGrid = !snapToGrid;
+  localStorage.setItem('flow.snap', snapToGrid ? '1' : '0');
+  const shell = $('flow-shell');
+  shell?.classList.toggle('show-grid', snapToGrid);
+  $('flow-snap-toggle')?.classList.toggle('on', snapToGrid);
+  toast(snapToGrid ? 'Snap to 20px grid on' : 'Snap to grid off');
+}
+
+function centerOnNode(node) {
+  if (!node) return;
+  const r = wrap.getBoundingClientRect();
+  const size = nodeSize(node);
+  view.x = r.width / 2 - ((Number(node.x) || 0) + size.w / 2) * view.zoom;
+  view.y = r.height / 2 - ((Number(node.y) || 0) + size.h / 2) * view.zoom;
+  applyView();
+  renderNodes();
+  renderEdges();
+}
+
+function runGraphSearch(query) {
+  const script = activeScript();
+  const q = String(query || '').trim().toLowerCase();
+  if (!script || !q) { graphSearchMatches = []; graphSearchIndex = 0; }
+  else {
+    graphSearchMatches = script.graph.nodes.filter((node) => {
+      const def = defOf(node);
+      return `${def?.title || node.type} ${node.type} ${node.config?.name || ''} ${node.config?.text || ''} ${node.config?.collection || ''}`.toLowerCase().includes(q);
+    }).map((node) => node.id);
+    graphSearchIndex = 0;
+  }
+  const count = $('flow-graph-search-count');
+  if (count) count.textContent = graphSearchMatches.length ? `${graphSearchIndex + 1}/${graphSearchMatches.length}` : 'None';
+  if (graphSearchMatches.length) focusGraphMatch();
+}
+function focusGraphMatch() {
+  const id = graphSearchMatches[graphSearchIndex];
+  if (!id) return;
+  const node = nodeById(id);
+  setSelection([id]);
+  inspectorTab = 'node';
+  centerOnNode(node);
+  renderInspector();
+}
+function stepGraphSearch(delta) {
+  if (!graphSearchMatches.length) return;
+  graphSearchIndex = (graphSearchIndex + delta + graphSearchMatches.length) % graphSearchMatches.length;
+  const count = $('flow-graph-search-count');
+  if (count) count.textContent = `${graphSearchIndex + 1}/${graphSearchMatches.length}`;
+  focusGraphMatch();
+}
+function openGraphSearch() {
+  const bar = $('flow-findbar');
+  if (!bar) return;
+  bar.hidden = false;
+  const input = $('flow-graph-search');
+  input?.focus();
+  input?.select();
+  runGraphSearch(input?.value || '');
+}
+
 function bindToolbar() {
-  $('flow-add-node')?.addEventListener('click', () => { libraryCategory = 'All'; libraryQuery = ''; $('library-search').value = ''; renderLibrary(); openDialog('flow-library'); });
   $('flow-compile')?.addEventListener('click', () => compile(false));
   $('flow-test')?.addEventListener('click', openTest);
   $('flow-undo')?.addEventListener('click', undo);
   $('flow-redo')?.addEventListener('click', redo);
   $('flow-fit')?.addEventListener('click', fitView);
   $('flow-layout')?.addEventListener('click', autoLayout);
+  $('flow-find')?.addEventListener('click', openGraphSearch);
+  $('flow-docs')?.addEventListener('click', () => { inspectorTab = 'docs'; setSelection([]); renderInspector(); $('flow-shell')?.classList.add('has-inspector'); });
+  $('flow-graph-search')?.addEventListener('input', (event) => runGraphSearch(event.target.value));
+  $('flow-graph-search')?.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') { event.preventDefault(); stepGraphSearch(event.shiftKey ? -1 : 1); }
+    if (event.key === 'Escape') { $('flow-findbar').hidden = true; }
+  });
+  $('flow-graph-next')?.addEventListener('click', () => stepGraphSearch(1));
+  $('flow-graph-prev')?.addEventListener('click', () => stepGraphSearch(-1));
+  $('flow-graph-close')?.addEventListener('click', () => { $('flow-findbar').hidden = true; });
+  $('flow-snap-toggle')?.addEventListener('click', toggleSnap);
+  document.querySelectorAll('#flow-selection-hud [data-align]').forEach((btn) => btn.addEventListener('click', () => alignSelection(btn.dataset.align)));
+  document.querySelectorAll('#flow-selection-hud [data-distribute]').forEach((btn) => btn.addEventListener('click', () => distributeSelection(btn.dataset.distribute)));
   $('flow-export')?.addEventListener('click', () => { renderExportFiles(); openDialog('flow-export-dialog'); });
   $('flow-bookmark')?.addEventListener('click', addBookmark);
   $('flow-zoom-in')?.addEventListener('click', () => zoomBy(1.15));
@@ -1750,9 +2383,25 @@ function bindToolbar() {
   $('flow-test-dialog')?.addEventListener('click', (e) => { if (e.target === e.currentTarget) closeDialog('flow-test-dialog'); });
   document.querySelectorAll('[data-close-dialog]').forEach((btn) => btn.addEventListener('click', () => closeDialog(btn.dataset.closeDialog)));
   $('library-search')?.addEventListener('input', (e) => { libraryQuery = e.target.value; renderLibrary(); });
+  $('library-search')?.addEventListener('keydown', (e) => {
+    const results = [...document.querySelectorAll('#library-results [data-library-node]')];
+    if (!results.length) return;
+    const active = document.activeElement;
+    const index = results.indexOf(active);
+    if (e.key === 'Enter' && active?.id === 'library-search') {
+      e.preventDefault();
+      (results[index === -1 ? 0 : index]).click();
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      results[Math.min(results.length - 1, index + 1)]?.focus();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      results[Math.max(0, index - 1)]?.focus();
+    }
+  });
   $('library-clear')?.addEventListener('click', () => { libraryQuery = ''; $('library-search').value = ''; renderLibrary(); });
   $('test-run')?.addEventListener('click', runSimulation);
-  $('fe-settings')?.addEventListener('click', () => { inspectorTab = 'project'; selectedNodeId = null; renderInspector(); $('flow-shell')?.classList.add('has-inspector'); });
+  $('fe-settings')?.addEventListener('click', () => { inspectorTab = 'project'; setSelection([]); renderInspector(); $('flow-shell')?.classList.add('has-inspector'); });
   document.addEventListener('cascade:menu', (event) => {
     const action = event.detail?.action;
     switch (action) {
@@ -1778,12 +2427,16 @@ function bindToolbar() {
   $('fe-search')?.addEventListener('input', renderExplorer);
   $('fi-close-mobile')?.addEventListener('click', () => $('flow-shell').classList.remove('has-inspector'));
   $('flow-mobile-project')?.addEventListener('click', () => $('flow-shell')?.classList.toggle('has-explorer'));
-  document.querySelectorAll('.fi-tab').forEach((tab) => tab.addEventListener('click', () => { inspectorTab = tab.dataset.fi; if (inspectorTab !== 'node') selectedNodeId = null; renderInspector(); }));
+  document.querySelectorAll('.fi-tab').forEach((tab) => tab.addEventListener('click', () => { inspectorTab = tab.dataset.fi; if (inspectorTab !== 'node') setSelection([]); renderInspector(); }));
   document.querySelectorAll('.fb-tab').forEach((tab) => tab.addEventListener('click', () => {
     document.querySelectorAll('.fb-tab').forEach((x) => x.classList.toggle('on', x === tab));
     document.querySelectorAll('.fb-pane').forEach((p) => p.classList.toggle('on', p.id === `fb-${tab.dataset.fb}`));
   }));
   fiBody?.addEventListener('click', (e) => {
+    const align = e.target.closest('[data-align]');
+    if (align) { alignSelection(align.dataset.align); return; }
+    const distribute = e.target.closest('[data-distribute]');
+    if (distribute) { distributeSelection(distribute.dataset.distribute); return; }
     const btn = e.target.closest('[data-pin-disconnect]');
     if (!btn || READONLY) return;
     const node = nodeById(selectedNodeId);
@@ -1800,13 +2453,24 @@ function bindToolbar() {
   fiBody?.addEventListener('input', (e) => { if (e.target.matches('textarea[data-json]')) parseFieldValue(e.target); });
   fiBody?.addEventListener('change', onInspectorChange);
   fiBody?.addEventListener('input', (e) => { if (!e.target.matches('input[type=text], input[type=number], textarea:not([data-json])')) return; onInspectorChange(e); });
+  nodesEl?.addEventListener('click', (e) => {
+    const toggle = e.target.closest('[data-group-toggle]');
+    if (!toggle) return;
+    e.stopPropagation();
+    const id = toggle.dataset.groupToggle;
+    if (collapsedGroups.has(id)) collapsedGroups.delete(id); else collapsedGroups.add(id);
+    renderNodes();
+    renderEdges();
+  });
   nodesEl?.addEventListener('pointerdown', (e) => {
     const pin = e.target.closest('.flow-pin');
     if (pin) { startConnection(e, pin); return; }
     const nodeEl = e.target.closest('.flow-node');
     if (!nodeEl) return;
     if (e.target.closest('.fn-head')) { startNodeDrag(e, nodeEl); return; }
-    selectedNodeId = nodeEl.dataset.id;
+    if (e.shiftKey) {
+      if (selection.has(nodeEl.dataset.id)) { selection.delete(nodeEl.dataset.id); selectedNodeId = [...selection][0] || null; } else { selection.add(nodeEl.dataset.id); selectedNodeId = nodeEl.dataset.id; }
+    } else if (!isSelected(nodeEl.dataset.id)) setSelection([nodeEl.dataset.id]);
     selectedEdgeId = null;
     inspectorTab = 'node';
     $('flow-shell')?.classList.remove('has-explorer');
@@ -1816,7 +2480,7 @@ function bindToolbar() {
   });
   nodesEl?.addEventListener('dblclick', (e) => {
     const nodeEl = e.target.closest('.flow-node');
-    if (nodeEl) { inspectorTab = 'node'; selectedNodeId = nodeEl.dataset.id; renderNodes(); renderInspector(); }
+    if (nodeEl) { inspectorTab = 'node'; setSelection([nodeEl.dataset.id]); renderNodes(); renderInspector(); }
   });
   wrap?.addEventListener('contextmenu', (event) => {
     event.preventDefault();
@@ -1827,7 +2491,7 @@ function bindToolbar() {
       const edge = script?.graph.edges.find((item) => item.id === edgeEl.dataset.edge);
       if (edge) {
         selectedEdgeId = edge.id;
-        selectedNodeId = null;
+        setSelection([]);
         renderNodes(); renderEdges(); renderInspector();
         showEdgeMenu(edge, x, y);
       }
@@ -1835,7 +2499,7 @@ function bindToolbar() {
     }
     const pinEl = event.target.closest('.flow-pin');
     if (pinEl) {
-      selectedNodeId = pinEl.dataset.node;
+      setSelection([pinEl.dataset.node]);
       selectedEdgeId = null;
       inspectorTab = 'node';
       renderNodes(); renderInspector();
@@ -1846,7 +2510,7 @@ function bindToolbar() {
     if (nodeEl) {
       const node = nodeById(nodeEl.dataset.id);
       if (!node) return;
-      selectedNodeId = node.id;
+      if (!isSelected(node.id)) setSelection([node.id]);
       selectedEdgeId = null;
       inspectorTab = 'node';
       renderNodes(); renderInspector();
@@ -1859,7 +2523,7 @@ function bindToolbar() {
   wrap?.addEventListener('pointerdown', startPan);
   wrap?.addEventListener('click', (e) => {
     if (suppressCanvasClick) { suppressCanvasClick = false; return; }
-    if (!e.target.closest('.flow-node,.flow-pin,.flow-minimap')) { selectedNodeId = null; selectedEdgeId = null; renderNodes(); renderEdges(); renderInspector(); }
+    if (!e.target.closest('.flow-node,.flow-pin,.flow-minimap')) { setSelection([]); selectedEdgeId = null; renderNodes(); renderEdges(); renderInspector(); }
   });
   wrap?.addEventListener('wheel', (e) => {
     e.preventDefault();
@@ -1893,25 +2557,46 @@ function bindToolbar() {
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); compile(false); return; }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); return; }
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); $('flow-add-node').click(); return; }
-    if (e.key === 'Escape') { if (connecting) { cancelConnection(); toast('Connection cancelled'); return; } document.querySelector('.flow-context-menu')?.remove(); return; }
-    if (typing) return;
-    if (e.code === 'Space') { spaceDown = true; e.preventDefault(); }
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c' && selectedNodeId) { const n = nodeById(selectedNodeId); if (n) { clipboard = JSON.parse(JSON.stringify(n)); toast('Node copied'); } return; }
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v' && clipboard) {
-      if (READONLY) return;
-      snapshot();
-      const copy = { ...JSON.parse(JSON.stringify(clipboard)), id: flowId('n'), x: Number(clipboard.x) + 30, y: Number(clipboard.y) + 30 };
-      activeScript().graph.nodes.push(copy);
-      selectedNodeId = copy.id;
-      renderAll();
-      markDirty();
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openLibrary(); return; }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') { e.preventDefault(); openGraphSearch(); return; }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && !typing) {
+      e.preventDefault();
+      setSelection(activeScript()?.graph.nodes.filter((node) => !['comment', 'group'].includes(defOf(node)?.special)).map((node) => node.id) || []);
+      renderNodes(); renderInspector();
       return;
     }
+    if (e.key === 'Escape') {
+      if (connecting) { cancelConnection(); toast('Connection cancelled'); return; }
+      if ($('flow-findbar') && !$('flow-findbar').hidden) { $('flow-findbar').hidden = true; return; }
+      document.querySelector('.flow-context-menu')?.remove();
+      return;
+    }
+    if (typing) return;
+    if (e.code === 'Space') { spaceDown = true; e.preventDefault(); }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c' && selectedNodeId) { e.preventDefault(); copySelection(false); return; }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'x' && selectedNodeId) { e.preventDefault(); copySelection(true); return; }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v' && clipboard) { e.preventDefault(); pasteClipboard(); return; }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'd' && selectedNodeId) { e.preventDefault(); duplicateSelectedNode(); return; }
-    if (e.key === 'Delete' || e.key === 'Backspace') { if (selectedEdgeId) { const s = activeScript(); snapshot(); s.graph.edges = s.graph.edges.filter((x) => x.id !== selectedEdgeId); selectedEdgeId = null; renderAll(); markDirty(); } else if (selectedNodeId) deleteSelectedNode(); return; }
+    if (e.key === 'Delete' || e.key === 'Backspace') {
+      if (selectedEdgeId) { const s = activeScript(); snapshot(); s.graph.edges = s.graph.edges.filter((x) => x.id !== selectedEdgeId); selectedEdgeId = null; renderAll(); markDirty(); }
+      else if (selectedNodeId) deleteSelectedNode();
+      return;
+    }
+    if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key) && selection.size) {
+      e.preventDefault();
+      const step = e.shiftKey ? 20 : 1;
+      snapshot();
+      for (const node of selectedNodes()) {
+        if (e.key === 'ArrowLeft') node.x = (Number(node.x) || 0) - step;
+        if (e.key === 'ArrowRight') node.x = (Number(node.x) || 0) + step;
+        if (e.key === 'ArrowUp') node.y = (Number(node.y) || 0) - step;
+        if (e.key === 'ArrowDown') node.y = (Number(node.y) || 0) + step;
+      }
+      renderNodes(); renderEdges(); markDirty();
+      return;
+    }
     if (e.key.toLowerCase() === 'f') fitView();
-    if (e.key.toLowerCase() === 'a' && !e.metaKey && !e.ctrlKey) $('flow-add-node').click();
+    if (e.key.toLowerCase() === 'a' && !e.metaKey && !e.ctrlKey) openLibrary();
   });
   document.addEventListener('keyup', (e) => { if (e.code === 'Space') spaceDown = false; });
 }
@@ -1951,7 +2636,7 @@ function newScript() {
   if (safeType === 'event') script.event = prompt('Gateway event key', 'messageCreate') || 'messageCreate';
   content.scripts.push(script);
   activeScriptId = script.id;
-  selectedNodeId = null;
+  setSelection([]);
   renderAll();
   markDirty();
 }
@@ -1972,7 +2657,7 @@ function openTest() {
   if (select) select.innerHTML = content.scripts.map((s) => `<option value="${esc(s.id)}" ${s.id === activeScriptId ? 'selected' : ''}>${esc(s.name)} · ${esc(s.type)}</option>`).join('');
   select?.addEventListener('change', () => {
     activeScriptId = select.value;
-    selectedNodeId = null;
+    setSelection([]);
     selectedEdgeId = null;
     renderAll();
   });
@@ -1981,7 +2666,22 @@ function openTest() {
   openDialog('flow-test-dialog');
 }
 
+function renderFlowTabs() {
+  const host = $('flow-tabs');
+  if (!host) return;
+  host.innerHTML = content.scripts.map((script) => `<button class="flow-tab ${script.id === activeScriptId ? 'on' : ''} ${script.enabled === false ? 'off' : ''}" type="button" data-flow-tab="${esc(script.id)}" role="tab" aria-selected="${script.id === activeScriptId}"><span class="tab-dot" style="background:${script.type === 'command' ? '#f472b6' : script.type === 'event' ? '#38bdf8' : script.type === 'function' ? '#eab308' : '#94a3b8'}"></span>${esc(script.name)}</button>`).join('')
+    + '<button class="flow-tab" type="button" id="flow-tab-new" title="New script">+</button>';
+  host.querySelectorAll('[data-flow-tab]').forEach((tab) => tab.addEventListener('click', () => {
+    activeScriptId = tab.dataset.flowTab;
+    setSelection([]);
+    inspectorTab = 'script';
+    renderAll();
+  }));
+  $('flow-tab-new')?.addEventListener('click', newScript);
+}
+
 function renderAll() {
+  renderFlowTabs();
   renderExplorer();
   renderNodes();
   renderInspector();
@@ -1993,6 +2693,8 @@ function renderAll() {
 
 function boot() {
   if (!DOC.id) return;
+  $('flow-shell')?.classList.toggle('show-grid', snapToGrid);
+  $('flow-snap-toggle')?.classList.toggle('on', snapToGrid);
   if (!activeScriptId) activeScriptId = content.scripts[0]?.id || null;
   renderAll();
   applyView();
@@ -2017,7 +2719,7 @@ function boot() {
     apply: (next) => {
       content = normalizeFlow(next || {});
       if (!content.scripts.find((s) => s.id === activeScriptId)) activeScriptId = content.scripts[0]?.id || null;
-      selectedNodeId = null;
+      setSelection([]);
       selectedEdgeId = null;
       renderAll();
       applyView();

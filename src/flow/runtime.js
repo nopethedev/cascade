@@ -205,7 +205,14 @@ export function createFlowRuntime({ client, project = {}, deps = {} }) {
 
   function sortRows(rows, sort) {
     const spec = str(sort).trim();
-    if (!spec) return rows;
+    if (!spec) {
+      return [...rows].sort((a, b) => {
+        if (a === b) return 0;
+        if (a === undefined || a === null) return 1;
+        if (b === undefined || b === null) return -1;
+        return a > b ? 1 : -1;
+      });
+    }
     const [path, direction] = spec.split(':');
     const dir = str(direction || 'asc').toLowerCase() === 'desc' ? -1 : 1;
     return [...rows].sort((a, b) => {
@@ -1643,8 +1650,8 @@ export function createFlowRuntime({ client, project = {}, deps = {} }) {
       }
       case 'db.exists': return { exists: (await dbGet(args.collection, args.key)) !== undefined };
       case 'db.count': {
-        const rows = filterRows(await dbAll(args.collection), args.filter);
-        return { count: rows.length };
+        const all = (await dbAll(args.collection)).map((row) => (row && typeof row.value === 'object' && row.value !== null && !Array.isArray(row.value) ? { ...row.value, key: row.key } : row));
+        return { count: filterRows(all, args.filter).length };
       }
       case 'db.inc': {
         const current = await dbGet(args.collection, args.key);

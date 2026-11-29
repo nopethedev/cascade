@@ -701,6 +701,114 @@ function flowTicket() {
   return flow;
 }
 
+function flowPrefix() {
+  const flow = flowProject('Prefix Ping Bot', 'A message-prefix command that works without slash registration.');
+  const entry = fn('command-entry', 30, 80);
+  const reply = fn('command-respond', 330, 80, { content: 'Pong! Prefix commands are working.' });
+  flow.scripts = [flowScript({
+    name: 'Prefix Ping', command: { name: 'ping', description: 'Prefix latency check', kind: 'prefix' },
+    nodes: [entry, reply], edges: [fe(entry.id, 'next', reply.id, 'exec')],
+  })];
+  return flow;
+}
+
+function flowReactionRoles() {
+  const flow = flowProject('Reaction Roles', 'Grant a role when a member reacts to a message. Set REACTION_ROLE_ID or edit the node.');
+  const entry = fn('event-reaction', 30, 80);
+  const grant = fn('reaction-role', 340, 80, { emoji: '✅', roleId: '' });
+  flow.project.intents = ['Guilds', 'GuildMessages', 'GuildMessageReactions', 'GuildMembers'];
+  flow.scripts = [flowScript({
+    name: 'Reaction Role', type: 'event', event: 'messageReactionAdd',
+    nodes: [entry, grant],
+    edges: [fe(entry.id, 'next', grant.id, 'exec'), fe(entry.id, 'reaction', grant.id, 'reaction', 'data'), fe(entry.id, 'user', grant.id, 'user', 'data')],
+  })];
+  return flow;
+}
+
+function flowGiveaway() {
+  const flow = flowProject('Giveaway Bot', 'A giveaway message with a button entry and a confirmation reply. No paid entry mechanics.');
+  const entry = fn('command-entry', 30, 80);
+  const embed = fn('embed-create', 300, 260, {
+    title: '🎉 Giveaway', description: 'Click the button below to enter.\nThe winner is drawn by the host.', color: '#6366f1',
+  });
+  const button = fn('component-button', 300, 470, { label: 'Enter giveaway', style: 'Success', customId: 'giveaway_enter' });
+  const row = fn('component-row', 560, 470, {});
+  const send = fn('message-send', 820, 80, {});
+  const reply = fn('command-respond', 1080, 80, { content: 'Giveaway posted.', ephemeral: true });
+  flow.scripts = [flowScript({
+    name: 'Start Giveaway', command: { name: 'giveaway', description: 'Post a giveaway with an entry button' },
+    nodes: [entry, embed, button, row, send, reply],
+    edges: [
+      fe(entry.id, 'next', send.id, 'exec'), fe(send.id, 'next', reply.id, 'exec'),
+      fe(embed.id, 'embed', send.id, 'embeds', 'data'),
+      fe(button.id, 'component', row.id, 'components', 'data'),
+      fe(row.id, 'row', send.id, 'components', 'data'),
+    ],
+  })];
+  return flow;
+}
+
+function flowStats() {
+  const flow = flowProject('Server Statistics', 'A /stats command that reports member count and bot latency.');
+  const entry = fn('command-entry', 30, 80);
+  const guild = fn('guild-get', 300, 250, { property: 'memberCount' });
+  const bot = fn('bot-info', 300, 470, {});
+  const members = fn('string-op', 560, 250, { operation: 'concat', a: ' members', b: '' });
+  const latency = fn('string-op', 560, 470, { operation: 'concat', a: ' ms latency', b: '' });
+  const combined = fn('string-op', 800, 250, { operation: 'concat', a: ' · ', b: '' });
+  const reply = fn('command-respond', 1040, 80, { content: 'Stats unavailable' });
+  flow.scripts = [flowScript({
+    name: 'Stats', command: { name: 'stats', description: 'Show server statistics' },
+    nodes: [entry, guild, bot, members, latency, combined, reply],
+    edges: [
+      fe(entry.id, 'next', reply.id, 'exec'),
+      fe(entry.id, 'guild', guild.id, 'guild', 'data'),
+      fe(guild.id, 'value', members.id, 'input', 'data'),
+      fe(bot.id, 'latency', latency.id, 'input', 'data'),
+      fe(members.id, 'value', combined.id, 'input', 'data'),
+      fe(latency.id, 'value', combined.id, 'a', 'data'),
+      fe(combined.id, 'value', reply.id, 'content', 'data'),
+    ],
+  })];
+  return flow;
+}
+
+function flowInventory() {
+  const flow = flowProject('Inventory Bot', 'A database-backed inventory. /additem appends an item to the caller\'s record.');
+  flow.project.database = { backend: 'json', env: 'DATABASE_URL', jsonPath: 'data/inventory.json' };
+  const entry = fn('command-entry', 30, 80);
+  const who = fn('interaction-get', 280, 320, { property: 'user' });
+  const id = fn('property-get', 500, 320, { path: 'id' });
+  const item = fn('command-option', 280, 520, { name: 'item', fallback: 'Potion' });
+  const get = fn('db-get', 720, 80, { collection: 'inventory' });
+  const items = fn('property-get', 720, 380, { path: 'items', fallback: [] });
+  const append = fn('array-op', 940, 380, { operation: 'append' });
+  const patch = fn('object-op', 1140, 380, { operation: 'set', path: 'items' });
+  const update = fn('db-update', 1340, 80, { collection: 'inventory', create: true });
+  const reply = fn('command-respond', 1580, 80, { content: 'Item added.' });
+  flow.scripts = [flowScript({
+    name: 'Add Item',
+    command: {
+      name: 'additem', description: 'Add an item to your inventory',
+      options: [{ type: 3, name: 'item', description: 'Item name', required: true }],
+    },
+    nodes: [entry, who, id, item, get, items, append, patch, update, reply],
+    edges: [
+      fe(entry.id, 'next', update.id, 'exec'), fe(update.id, 'next', reply.id, 'exec'),
+      fe(entry.id, 'interaction', who.id, 'interaction', 'data'),
+      fe(who.id, 'user', id.id, 'object', 'data'),
+      fe(id.id, 'value', get.id, 'key', 'data'),
+      fe(id.id, 'value', update.id, 'key', 'data'),
+      fe(get.id, 'value', items.id, 'object', 'data'),
+      fe(items.id, 'value', append.id, 'input', 'data'),
+      fe(item.id, 'value', append.id, 'argument', 'data'),
+      fe(append.id, 'value', patch.id, 'value', 'data'),
+      fe(patch.id, 'value', update.id, 'patch', 'data'),
+    ],
+  })];
+  return flow;
+}
+
 function flowPoll() {
   const flow = flowProject('Poll Bot', 'Create a native Discord poll from a command.');
   const entry = fn('command-entry', 30, 80);
@@ -776,6 +884,7 @@ TEMPLATES.push(
 TEMPLATES.push(
   { id: 'flow-blank', name: 'Blank Discord bot', kind: 'flow', category: 'blank', description: 'An empty visual bot with a ready graph and no commands.', build: () => blankFlow('My Discord Bot') },
   { id: 'flow-ping', name: 'Slash command starter', kind: 'flow', category: 'development', description: 'A working /ping command compiled to JavaScript.', build: flowPing },
+  { id: 'flow-prefix', name: 'Prefix ping bot', kind: 'flow', category: 'development', description: 'A message-prefix command with no slash registration.', build: flowPrefix },
   { id: 'flow-utility', name: 'Utility bot', kind: 'flow', category: 'development', description: 'Ping and server information commands.', build: flowUtility },
   { id: 'flow-moderation', name: 'Moderation bot', kind: 'flow', category: 'development', description: 'Ban command with permissions and reply paths.', build: flowModeration },
   { id: 'flow-welcome', name: 'Welcome bot', kind: 'flow', category: 'community', description: 'Welcome messages and automatic roles on join.', build: flowWelcome },
@@ -787,6 +896,10 @@ TEMPLATES.push(
   { id: 'flow-leveling', name: 'Leveling bot', kind: 'flow', category: 'community', description: 'Message XP stored in an atomic JSON database.', build: flowLeveling },
   { id: 'flow-logging', name: 'Logging bot', kind: 'flow', category: 'community', description: 'Deleted message and member join logs.', build: flowLogging },
   { id: 'flow-community', name: 'Community management', kind: 'flow', category: 'community', description: 'Welcome plus community utility commands.', build: flowCommunity },
+  { id: 'flow-reactionroles', name: 'Reaction roles', kind: 'flow', category: 'community', description: 'Grant a role when a member reacts to a message.', build: flowReactionRoles },
+  { id: 'flow-giveaway', name: 'Giveaway bot', kind: 'flow', category: 'community', description: 'A giveaway post with an entry button and confirmation.', build: flowGiveaway },
+  { id: 'flow-stats', name: 'Server statistics bot', kind: 'flow', category: 'development', description: 'Member counts and latency in one command.', build: flowStats },
+  { id: 'flow-inventory', name: 'Inventory system', kind: 'flow', category: 'community', description: 'A database-backed per-user inventory with /additem.', build: flowInventory },
 );
 
 export function getTemplate(id) {

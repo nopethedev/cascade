@@ -4,7 +4,9 @@ import { Op } from 'sequelize';
 import { FileRecord, DocVersion, Folder, Template, FormResponse, StudioCommand, StudioSnapshot, MotionAsset, MotionJob, sequelize, getSettings } from './db.js';
 import { validateCommand, applyCommandToContent } from './studio.js';
 import { KIND_BY_ID, TEMPLATES, buildContent } from './templates.js';
-import { blankScript, normalizeFlow } from '../public/flow/schema.mjs';
+import { blankScript, normalizeFlow, flowId } from '../public/flow/schema.mjs';
+import { NODE_LIBRARY, NODE_BY_TYPE, docsFor, searchNodeDefs } from '../public/flow/nodes.mjs';
+import { canConnect } from '../public/flow/types.mjs';
 import { redactFlowSecrets, scanFlowSecrets } from '../public/flow/secrets.mjs';
 import { compileFlow, renderExport, validateFlow } from './flow/compiler.js';
 import { buildPdfTemplate } from './pdfTemplates.js';
@@ -36,6 +38,9 @@ const READ_TOOLS = new Set([
   'flow_get_project',
   'flow_compile',
   'flow_export',
+  'flow_list_nodes',
+  'flow_get_node',
+  'flow_validate',
   'motion_list_projects',
   'motion_get_project',
   'motion_list_media',
@@ -159,6 +164,41 @@ async function snapshot(file, userId) {
     attributes: ['id'],
   });
   if (old.length) await DocVersion.destroy({ where: { id: { [Op.in]: old.map((o) => o.id) } } });
+}
+
+async function saveFlowProject(file, content, expectedVersion, ctx) {
+  const serialized = serializedSize(content);
+  const incoming = Number(expectedVersion) || 0;
+  const expected = incoming || file.version;
+  if (incoming && incoming !== file.version) throw new ToolError(`version conflict: current version is ${file.version}`);
+  const [affected] = await FileRecord.update(
+    { content: serialized, size: Buffer.byteLength(serialized), version: sequelize.literal('version + 1'), updatedAt: new Date() },
+    { where: { id: file.id, version: expected } },
+  );
+  if (!affected) {
+    const latest = await FileRecord.findByPk(file.id, { attributes: ['version'] });
+    throw new ToolError(latest ? `version conflict: current version is ${latest.version}` : 'document not found');
+  }
+  await snapshot(file, ctx.user.id);
+  await file.reload();
+  recordEvent(ctx.req, 'edit', { fileId: file.id });
+  return file;
+}
+
+function flowScriptOf(content, scriptId) {
+  if (!scriptId) return content.scripts[0] || null;
+  return content.scripts.find((script) => script.id === scriptId) || null;
+}
+
+function flowPinOf(node, pinId) {
+  const def = NODE_BY_TYPE.get(node.type);
+  if (!def) return null;
+  return [...(def.inputs || []), ...(def.outputs || [])].find((pin) => pin.id === pinId) || null;
+}
+
+function flowSummary(def) {
+  const doc = docsFor(def);
+  return { type: def.type, title: def.title, category: def.category, description: def.description, aliases: doc.aliases.slice(0, 10) };
 }
 
 function clampLimit(value) {
@@ -392,6 +432,110 @@ const tools = [
         version: { type: 'integer', minimum: 1 },
       },
       required: ['id', 'name', 'type'],
+    },
+  },
+  {
+    name: 'flow_list_nodes',
+    description: 'Search the authoritative Cascade Flow node registry. Returns type ids, titles, categories, descriptions and aliases. Use a returned type with flow_add_node.',
+    inputSchema: {
+      type: 'object', additionalProperties: false,
+      properties: {
+        query: { type: 'string', maxLength: 100 },
+        category: { type: 'string', maxLength: 60 },
+        limit: { type: 'integer', minimum: 1, maximum: 200 },
+      },
+    },
+  },
+  {
+    name: 'flow_get_node',
+    description: 'Read one Flow node definition with typed inputs, outputs, configuration fields, permissions, intents, examples and errors.',
+    inputSchema: { type: 'object', additionalProperties: false, properties: { type: { type: 'string', minLength: 1 } }, required: ['type'] },
+  },
+  {
+    name: 'flow_validate',
+    description: 'Validate an owned Flow project without compiling it. Returns node-linked diagnostics and a summary per script.',
+    inputSchema: { type: 'object', additionalProperties: false, properties: { id: { type: 'string', minLength: 1 } }, required: ['id'] },
+  },
+  {
+    name: 'flow_add_node',
+    description: 'Add a registry node to a Flow script. Validates the node type and required fields, then returns the new node id and document version.',
+    inputSchema: {
+      type: 'object', additionalProperties: false,
+      properties: {
+        id: { type: 'string', minLength: 1 },
+        scriptId: { type: 'string', minLength: 1 },
+        type: { type: 'string', minLength: 1 },
+        x: { type: 'number' }, y: { type: 'number' },
+        config: { type: 'object', additionalProperties: true },
+        version: { type: 'integer', minimum: 1 },
+      },
+      required: ['id', 'type'],
+    },
+  },
+  {
+    name: 'flow_update_node',
+    description: 'Update a node config or position by merging config keys. Returns the updated node and version.',
+    inputSchema: {
+      type: 'object', additionalProperties: false,
+      properties: {
+        id: { type: 'string', minLength: 1 },
+        scriptId: { type: 'string' },
+        nodeId: { type: 'string', minLength: 1 },
+        config: { type: 'object', additionalProperties: true },
+        x: { type: 'number' }, y: { type: 'number' },
+        version: { type: 'integer', minimum: 1 },
+      },
+      required: ['id', 'nodeId'],
+    },
+  },
+  {
+    name: 'flow_remove_node',
+    description: 'Remove a node and every connection attached to it. Returns the removed node id and version.',
+    inputSchema: {
+      type: 'object', additionalProperties: false,
+      properties: {
+        id: { type: 'string', minLength: 1 }, scriptId: { type: 'string' },
+        nodeId: { type: 'string', minLength: 1 }, version: { type: 'integer', minimum: 1 },
+      },
+      required: ['id', 'nodeId'],
+    },
+  },
+  {
+    name: 'flow_connect',
+    description: 'Connect two Flow pins using the same type rules as the visual editor. Rejects execution/data mismatches and incompatible types with an explanation.',
+    inputSchema: {
+      type: 'object', additionalProperties: false,
+      properties: {
+        id: { type: 'string', minLength: 1 }, scriptId: { type: 'string' },
+        fromNode: { type: 'string', minLength: 1 }, fromPin: { type: 'string', minLength: 1 },
+        toNode: { type: 'string', minLength: 1 }, toPin: { type: 'string', minLength: 1 },
+        version: { type: 'integer', minimum: 1 },
+      },
+      required: ['id', 'fromNode', 'fromPin', 'toNode', 'toPin'],
+    },
+  },
+  {
+    name: 'flow_disconnect',
+    description: 'Remove one connection by edge id. Returns the removed edge id and version.',
+    inputSchema: {
+      type: 'object', additionalProperties: false,
+      properties: { id: { type: 'string', minLength: 1 }, scriptId: { type: 'string' }, edgeId: { type: 'string', minLength: 1 }, version: { type: 'integer', minimum: 1 } },
+      required: ['id', 'edgeId'],
+    },
+  },
+  {
+    name: 'flow_create_function',
+    description: 'Create a reusable Function script with typed parameters. Call it from graphs with a Call Function node.',
+    inputSchema: {
+      type: 'object', additionalProperties: false,
+      properties: {
+        id: { type: 'string', minLength: 1 },
+        name: { type: 'string', minLength: 1, maxLength: 60 },
+        params: { type: 'array', maxItems: 20, items: { type: 'object', additionalProperties: false, properties: { name: { type: 'string' }, type: { type: 'string' }, required: { type: 'boolean' }, description: { type: 'string' } }, required: ['name'] } },
+        returns: { type: 'string' },
+        version: { type: 'integer', minimum: 1 },
+      },
+      required: ['id', 'name'],
     },
   },
   {
@@ -1076,6 +1220,151 @@ async function callTool(name, args, ctx) {
       await file.reload();
       recordEvent(ctx.req, 'edit', { fileId: file.id });
       return textResult({ created: true, script: { id: script.id, name: script.name, type: script.type, entry: script.graph.nodes[0]?.id || null }, version: file.version });
+    }
+
+    if (name === 'flow_list_nodes') {
+      const query = String(input.query || '').trim();
+      const all = query
+        ? searchNodeDefs(query, { limit: clampLimit(input.limit || 60), category: input.category || '' })
+        : NODE_LIBRARY.filter((def) => !def.hidden && (!input.category || def.category === input.category)).slice(0, clampLimit(input.limit || 60));
+      return textResult({ count: all.length, nodes: all.map(flowSummary) });
+    }
+
+    if (name === 'flow_get_node') {
+      const def = NODE_BY_TYPE.get(String(input.type));
+      if (!def) return errorResult(`unknown node type: ${input.type}`);
+      return textResult(docsFor(def));
+    }
+
+    if (name === 'flow_validate') {
+      const file = await loadDoc(input.id, ctx.user);
+      if (file.kind !== 'flow') return errorResult('not a Flow project');
+      const validation = validateFlow(parseContent(file));
+      return textResult({
+        ok: validation.ok,
+        diagnostics: validation.diagnostics,
+        errors: validation.errors.length,
+        warnings: validation.diagnostics.filter((d) => d.severity === 'warning').length,
+        scripts: validation.project.scripts.map((script) => ({ id: script.id, name: script.name, type: script.type, nodes: script.graph.nodes.length, edges: script.graph.edges.length })),
+      });
+    }
+
+    if (name === 'flow_add_node') {
+      const file = await loadDoc(input.id, ctx.user);
+      if (file.kind !== 'flow') return errorResult('not a Flow project');
+      const def = NODE_BY_TYPE.get(String(input.type));
+      if (!def) return errorResult(`unknown node type: ${input.type}; call flow_list_nodes first`);
+      const content = normalizeFlow(parseContent(file));
+      const script = flowScriptOf(content, input.scriptId);
+      if (!script) return errorResult('script not found');
+      const config = input.config && typeof input.config === 'object' ? input.config : {};
+      for (const field of def.fields || []) {
+        const value = config[field.key] ?? field.default;
+        if (field.required && (value === undefined || value === null || String(value).trim() === '')) return errorResult(`required field “${field.key}” is missing`);
+      }
+      const node = { id: flowId('n'), type: def.type, x: Number(input.x) || 0, y: Number(input.y) || 0, config };
+      script.graph.nodes.push(node);
+      if (scanFlowSecrets(content).length) return errorResult('Flow projects may not store raw credentials; use an *Env field');
+      await saveFlowProject(file, content, input.version, ctx);
+      return textResult({ added: true, node: { ...node, title: def.title }, scriptId: script.id, version: file.version });
+    }
+
+    if (name === 'flow_update_node') {
+      const file = await loadDoc(input.id, ctx.user);
+      if (file.kind !== 'flow') return errorResult('not a Flow project');
+      const content = normalizeFlow(parseContent(file));
+      const scripts = input.scriptId ? [flowScriptOf(content, input.scriptId)].filter(Boolean) : content.scripts;
+      let script = null; let node = null;
+      for (const candidate of scripts) {
+        node = candidate.graph.nodes.find((item) => item.id === input.nodeId);
+        if (node) { script = candidate; break; }
+      }
+      if (!node || !script) return errorResult('node not found');
+      if (input.config && typeof input.config === 'object') {
+        node.config = { ...node.config, ...input.config };
+        // Setting a key to null removes it so defaults apply again.
+        for (const [key, value] of Object.entries(input.config)) if (value === null) delete node.config[key];
+      }
+      if (Number.isFinite(Number(input.x))) node.x = Number(input.x);
+      if (Number.isFinite(Number(input.y))) node.y = Number(input.y);
+      await saveFlowProject(file, content, input.version, ctx);
+      return textResult({ updated: true, node, scriptId: script.id, version: file.version });
+    }
+
+    if (name === 'flow_remove_node') {
+      const file = await loadDoc(input.id, ctx.user);
+      if (file.kind !== 'flow') return errorResult('not a Flow project');
+      const content = normalizeFlow(parseContent(file));
+      const scripts = input.scriptId ? [flowScriptOf(content, input.scriptId)].filter(Boolean) : content.scripts;
+      let script = null;
+      for (const candidate of scripts) {
+        if (candidate.graph.nodes.some((item) => item.id === input.nodeId)) { script = candidate; break; }
+      }
+      if (!script) return errorResult('node not found');
+      script.graph.nodes = script.graph.nodes.filter((item) => item.id !== input.nodeId);
+      script.graph.edges = script.graph.edges.filter((edge) => edge.from.node !== input.nodeId && edge.to.node !== input.nodeId);
+      await saveFlowProject(file, content, input.version, ctx);
+      return textResult({ removed: input.nodeId, scriptId: script.id, version: file.version });
+    }
+
+    if (name === 'flow_connect') {
+      const file = await loadDoc(input.id, ctx.user);
+      if (file.kind !== 'flow') return errorResult('not a Flow project');
+      const content = normalizeFlow(parseContent(file));
+      const script = flowScriptOf(content, input.scriptId);
+      if (!script) return errorResult('script not found');
+      const fromNode = script.graph.nodes.find((item) => item.id === input.fromNode);
+      const toNode = script.graph.nodes.find((item) => item.id === input.toNode);
+      if (!fromNode || !toNode) return errorResult('node not found');
+      const fromPin = flowPinOf(fromNode, input.fromPin);
+      const toPin = flowPinOf(toNode, input.toPin);
+      if (!fromPin || !toPin) return errorResult('pin not found');
+      if (fromPin.kind !== toPin.kind) return errorResult('execution pins only connect to execution pins, and data pins only connect to data pins');
+      const verdict = canConnect(fromPin.type, toPin.type);
+      if (!verdict.ok) return errorResult(`${verdict.reason} ${verdict.suggestion || ''}`.trim());
+      if (fromPin.kind !== 'exec') script.graph.edges = script.graph.edges.filter((edge) => !(edge.to.node === toNode.id && edge.to.pin === toPin.id));
+      const duplicate = script.graph.edges.find((edge) => edge.from.node === fromNode.id && edge.from.pin === fromPin.id && edge.to.node === toNode.id && edge.to.pin === toPin.id);
+      if (duplicate) return textResult({ connected: false, edge: duplicate, message: 'already connected' });
+      const edge = { id: flowId('w'), from: { node: fromNode.id, pin: fromPin.id }, to: { node: toNode.id, pin: toPin.id }, kind: fromPin.kind === 'exec' ? 'exec' : 'data' };
+      script.graph.edges.push(edge);
+      await saveFlowProject(file, content, input.version, ctx);
+      return textResult({ connected: true, edge, scriptId: script.id, version: file.version });
+    }
+
+    if (name === 'flow_disconnect') {
+      const file = await loadDoc(input.id, ctx.user);
+      if (file.kind !== 'flow') return errorResult('not a Flow project');
+      const content = normalizeFlow(parseContent(file));
+      const scripts = input.scriptId ? [flowScriptOf(content, input.scriptId)].filter(Boolean) : content.scripts;
+      let found = false;
+      for (const script of scripts) {
+        const before = script.graph.edges.length;
+        script.graph.edges = script.graph.edges.filter((edge) => edge.id !== input.edgeId);
+        if (script.graph.edges.length !== before) { found = true; break; }
+      }
+      if (!found) return errorResult('edge not found');
+      await saveFlowProject(file, content, input.version, ctx);
+      return textResult({ removed: input.edgeId, version: file.version });
+    }
+
+    if (name === 'flow_create_function') {
+      const file = await loadDoc(input.id, ctx.user);
+      if (file.kind !== 'flow') return errorResult('not a Flow project');
+      const content = normalizeFlow(parseContent(file));
+      const fnName = String(input.name || '').trim();
+      if (!/^[A-Za-z_$][\w$]{0,60}$/.test(fnName)) return errorResult('function names must start with a letter, _ or $');
+      if (content.scripts.some((script) => script.type === 'function' && script.name === fnName)) return errorResult(`function “${fnName}” already exists`);
+      const script = blankScript(flowId('s'), fnName, 'function');
+      script.params = Array.isArray(input.params) ? input.params.map((param) => ({
+        name: String(param.name || 'arg').replace(/[^A-Za-z0-9_]/g, '_'),
+        type: String(param.type || 'any'),
+        required: param.required !== false,
+        description: String(param.description || ''),
+      })) : [];
+      script.returns = String(input.returns || 'any');
+      content.scripts.push(script);
+      await saveFlowProject(file, content, input.version, ctx);
+      return textResult({ created: true, function: { id: script.id, name: script.name, params: script.params, returns: script.returns, entry: script.graph.nodes[0]?.id }, version: file.version });
     }
 
     if (name === 'studio_list_projects') {

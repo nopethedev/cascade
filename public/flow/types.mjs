@@ -100,6 +100,10 @@ export function canConnect(fromType, toType) {
     };
   }
   if (from === 'any' || to === 'any') return { ok: true, reason: '' };
+  // JSON/object/array inputs are containers: they accept any payload and the
+  // runtime passes builders and Discord objects through unchanged.
+  if (JSON_TYPES.has(to)) return { ok: true, reason: '' };
+  if (from === 'json') return { ok: true, reason: 'JSON is untyped at compile time; the runtime value must match the input.' };
   if (from === 'null' || to === 'null') return { ok: true, reason: '' };
   if (from === 'string' && to === 'number') return { ok: true, reason: 'The number will be parsed when the graph runs.' };
   if (from === 'number' && to === 'string') return { ok: true, reason: 'The number will be converted to text.' };

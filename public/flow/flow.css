@@ -322,3 +322,68 @@
   .library-cats { flex-direction: row; flex-wrap: wrap; max-height: 88px; }
   .export-grid, .test-grid { grid-template-columns: 1fr; }
 }
+
+/* ---------------------------------------------------------------- overhaul */
+.flow-tabs { display: flex; align-items: stretch; gap: 2px; padding: 4px 8px 0; background: #0b0b0f; border-bottom: 1px solid var(--flow-line); overflow-x: auto; scrollbar-width: none; flex: 0 0 auto; }
+.flow-tab { display: inline-flex; align-items: center; gap: 6px; border: 1px solid transparent; border-bottom: 0; border-radius: 5px 5px 0 0; background: transparent; color: var(--flow-muted); font: 9px Inter, system-ui, sans-serif; padding: 6px 10px; cursor: pointer; white-space: nowrap; }
+.flow-tab:hover { color: var(--flow-text); background: rgba(255,255,255,.04); }
+.flow-tab.on { color: var(--flow-text); background: var(--flow-panel); border-color: var(--flow-line); }
+.flow-tab .tab-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--flow-accent); }
+.flow-tab .tab-close { opacity: .5; font-size: 11px; }
+.flow-tab .tab-close:hover { opacity: 1; }
+
+.flow-findbar { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); z-index: 12; display: flex; align-items: center; gap: 6px; background: #14141a; border: 1px solid rgba(255,255,255,.18); border-radius: 6px; padding: 5px 7px; box-shadow: 0 12px 30px rgba(0,0,0,.5); }
+.flow-findbar input { width: 240px; background: #0b0b0f; border: 1px solid var(--flow-line); border-radius: 4px; color: var(--flow-text); font: 9px Inter, system-ui, sans-serif; padding: 5px 7px; }
+.flow-findbar span { color: var(--flow-muted); font: 9px Inter, system-ui, sans-serif; min-width: 54px; text-align: center; }
+
+.flow-selection-hud { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 11; display: flex; align-items: center; gap: 3px; background: rgba(18,18,24,.96); border: 1px solid rgba(255,255,255,.16); border-radius: 6px; padding: 4px 6px; box-shadow: 0 12px 30px rgba(0,0,0,.5); }
+.flow-selection-hud > span { color: var(--flow-muted); font: 9px Inter, system-ui, sans-serif; padding: 0 6px; white-space: nowrap; }
+.flow-selection-hud .flow-btn.on { background: rgba(244,63,94,.2); border-color: rgba(244,63,94,.5); color: #fecdd3; }
+
+.flow-node.multi { outline: 1px dashed rgba(244,63,94,.7); outline-offset: 3px; }
+.flow-node.snap-target { box-shadow: 0 0 0 2px rgba(34,211,238,.55); }
+.flow-node.special-group { pointer-events: auto; }
+.flow-node.special-group .fn-group-toggle { position: absolute; right: 8px; top: 6px; border: 0; background: rgba(0,0,0,.3); color: #d4d4da; border-radius: 3px; font: 9px Inter, system-ui, sans-serif; padding: 2px 6px; cursor: pointer; }
+.flow-node.special-group.collapsed { border-style: dashed; }
+.flow-box-select { position: absolute; z-index: 9; border: 1px solid rgba(34,211,238,.8); background: rgba(34,211,238,.10); pointer-events: none; }
+
+.flow-shell.show-grid .flow-canvas-wrap { background-image: radial-gradient(rgba(255,255,255,.09) 1px, transparent 1px); background-size: 20px 20px; }
+.flow-shell.show-grid .flow-canvas-wrap.snap-drag .flow-node.dragging { transition: none; }
+
+.library-layout { grid-template-columns: 150px minmax(220px, 1fr) minmax(220px, 300px); }
+.library-doc { border-left: 1px solid var(--flow-line); padding-left: 12px; max-height: 420px; overflow: auto; font: 9px Inter, system-ui, sans-serif; color: #c9c9d1; }
+.library-doc h4 { margin: 0 0 4px; font-size: 11px; color: #fff; }
+.library-doc .doc-cat { color: var(--flow-muted); text-transform: uppercase; letter-spacing: .08em; font-size: 8px; }
+.library-doc p { margin: 6px 0; line-height: 1.5; color: #a8a8b3; }
+.library-doc .doc-section { margin-top: 9px; }
+.library-doc .doc-section b { display: block; color: #e6e6ec; font-size: 8px; text-transform: uppercase; letter-spacing: .07em; margin-bottom: 3px; }
+.library-doc ul { margin: 0; padding-left: 14px; }
+.library-doc li { margin: 2px 0; line-height: 1.4; }
+.library-doc .doc-pin { display: flex; justify-content: space-between; gap: 6px; padding: 2px 0; border-bottom: 1px solid rgba(255,255,255,.05); }
+.library-doc .doc-pin em { color: var(--flow-muted); font-style: normal; }
+.library-doc .doc-warn { color: #fbbf24; }
+.library-node .aliases { display: block; color: #6f6f7a; font-size: 8px; margin-top: 2px; }
+.library-node.fav::after { content: '★'; color: #fbbf24; position: absolute; right: 8px; top: 7px; }
+.library-node { position: relative; }
+.library-node .fav-btn { position: absolute; right: 6px; bottom: 6px; border: 0; background: transparent; color: #6f6f7a; cursor: pointer; font-size: 10px; }
+.library-node .fav-btn.on { color: #fbbf24; }
+
+.fi-doc-meta { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0 2px; }
+.fi-doc-meta .fi-chip { font-size: 8px; }
+.fi-perm { color: #fbbf24; }
+.fi-preview { margin-top: 8px; border: 1px solid rgba(255,255,255,.1); border-radius: 6px; padding: 8px; background: #0d0d12; }
+.fi-preview .embed-card { border-left: 3px solid #6366f1; background: #15151c; border-radius: 4px; padding: 8px; }
+.fi-preview .embed-card b { display: block; font-size: 10px; margin-bottom: 3px; }
+.fi-preview .embed-card p { margin: 0; color: #b8b8c2; font-size: 9px; white-space: pre-wrap; }
+.fi-preview .embed-card .embed-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; margin-top: 6px; }
+.fi-preview .preview-btn { display: inline-block; border-radius: 3px; padding: 4px 10px; font-size: 9px; margin: 3px 4px 0 0; color: #fff; }
+.fi-preview .preview-select { border: 1px solid rgba(255,255,255,.2); border-radius: 4px; padding: 4px 8px; font-size: 9px; color: #b8b8c2; }
+.fi-align { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+.fi-var-row { display: flex; justify-content: space-between; gap: 8px; padding: 4px 0; border-bottom: 1px solid rgba(255,255,255,.05); font-size: 9px; }
+.fi-var-row code { color: #fbbf24; }
+.fi-var-scope { color: var(--flow-muted); font-size: 8px; }
+.fi-empty-note { color: var(--flow-muted); font-size: 9px; line-height: 1.5; }
+@media (max-width: 1100px) { .library-layout { grid-template-columns: 130px 1fr; } .library-doc { grid-column: 1 / -1; border-left: 0; border-top: 1px solid var(--flow-line); padding: 10px 0 0; max-height: 180px; } }
+
+.flow-pin .pin-dot { background: var(--pin-color, #94a3b8); }
+.library-section-label { grid-column: 1 / -1; font: 8px Inter, system-ui, sans-serif; letter-spacing: .12em; text-transform: uppercase; color: #6f6f7a; padding: 8px 2px 2px; }

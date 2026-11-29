@@ -63,6 +63,8 @@
     <button class="flow-btn icon" type="button" id="flow-redo" title="Redo (Ctrl+Shift+Z)"><span data-lucide="redo-2"></span></button>
     <button class="flow-btn icon" type="button" id="flow-fit" title="Fit graph (F)"><span data-lucide="maximize-2"></span></button>
     <button class="flow-btn icon" type="button" id="flow-layout" title="Auto layout"><span data-lucide="layout-grid"></span></button>
+    <button class="flow-btn icon" type="button" id="flow-find" title="Find in graph (Ctrl+F)"><span data-lucide="search"></span></button>
+    <button class="flow-btn icon" type="button" id="flow-docs" title="Node documentation"><span data-lucide="book-open"></span></button>
     <div class="blk-switch" role="group" aria-label="Coding mode">
       <button type="button" id="flow-mode-nodes" class="on" title="Node graph editor">Nodes</button>
       <button type="button" id="flow-mode-blocks" title="Block coding editor">Blocks</button>
@@ -88,12 +90,32 @@
     </aside>
 
     <section class="flow-canvas-col">
+      <div class="flow-tabs" id="flow-tabs" role="tablist" aria-label="Open flows"></div>
       <div class="flow-block-host" id="flow-block-host" hidden></div>
       <div class="flow-canvas-wrap" id="flow-canvas-wrap" tabindex="0" aria-label="Flow graph canvas">
         <div class="flow-empty" id="flow-empty"><div><b>Build something executable.</b>Add a command entry, connect an event to a reply, then compile real JavaScript.</div></div>
+        <div class="flow-findbar" id="flow-findbar" hidden>
+          <input id="flow-graph-search" type="search" placeholder="Find a node in this flow…" aria-label="Find node in graph" />
+          <span id="flow-graph-search-count"></span>
+          <button class="flow-btn mini" type="button" id="flow-graph-prev" title="Previous match"><span data-lucide="chevron-up"></span></button>
+          <button class="flow-btn mini" type="button" id="flow-graph-next" title="Next match"><span data-lucide="chevron-down"></span></button>
+          <button class="flow-btn mini" type="button" id="flow-graph-close" title="Close"><span data-lucide="x"></span></button>
+        </div>
         <div class="flow-world" id="flow-world">
           <svg class="flow-edges" id="flow-edges" width="4000" height="3000" aria-hidden="true"></svg>
           <div class="flow-nodes" id="flow-nodes"></div>
+        </div>
+        <div class="flow-selection-hud" id="flow-selection-hud" hidden>
+          <span id="flow-selection-count">2 selected</span>
+          <button class="flow-btn mini ghost" type="button" data-align="left" title="Align left">L</button>
+          <button class="flow-btn mini ghost" type="button" data-align="right" title="Align right">R</button>
+          <button class="flow-btn mini ghost" type="button" data-align="top" title="Align top">T</button>
+          <button class="flow-btn mini ghost" type="button" data-align="bottom" title="Align bottom">B</button>
+          <button class="flow-btn mini ghost" type="button" data-align="hcenter" title="Align horizontal centres">H</button>
+          <button class="flow-btn mini ghost" type="button" data-align="vcenter" title="Align vertical centres">V</button>
+          <button class="flow-btn mini ghost" type="button" data-distribute="h" title="Distribute horizontally">⇔</button>
+          <button class="flow-btn mini ghost" type="button" data-distribute="v" title="Distribute vertically">⇕</button>
+          <button class="flow-btn mini ghost" type="button" id="flow-snap-toggle" title="Snap to grid">Grid</button>
         </div>
         <div class="flow-canvas-hud">
           <button class="flow-btn mini" type="button" id="flow-zoom-out" title="Zoom out"><span data-lucide="zoom-out"></span></button>
@@ -129,6 +151,8 @@
       <div class="fi-tabs">
         <button class="fi-tab on" type="button" data-fi="node">Node</button>
         <button class="fi-tab" type="button" data-fi="script">Script</button>
+        <button class="fi-tab" type="button" data-fi="variables">Variables</button>
+        <button class="fi-tab" type="button" data-fi="docs">Docs</button>
         <button class="fi-tab" type="button" data-fi="project">Project</button>
       </div>
       <div class="fi-body" id="fi-body"></div>
@@ -146,6 +170,7 @@
     <div class="library-layout">
       <div class="library-cats" id="library-cats"></div>
       <div class="library-results" id="library-results"></div>
+      <div class="library-doc" id="library-doc"><div class="fi-empty">Select a node to read its documentation.</div></div>
     </div>
   </div>
 </dialog>

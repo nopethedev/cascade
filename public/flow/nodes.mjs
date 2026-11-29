@@ -49,7 +49,7 @@ function node(type, title, category, operation, options = {}) {
     category,
     color: options.color || COLORS[category] || '#64748b',
     icon: options.icon || title.slice(0, 2).toUpperCase(),
-    description: options.description || '',
+    description: options.description || `${title} (${String(operation || 'node').replace(/\./g, ' ')}).`,
     operation,
     inputs: options.inputs || [],
     outputs: options.outputs || [exec('next')],

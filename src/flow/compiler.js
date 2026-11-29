@@ -221,12 +221,12 @@ function runValidation(content, project, diagnostics) {
       }
       for (const field of fieldsFor(node)) {
         if (!field.required) continue;
-        const value = node.config?.[field.key];
+        const value = node.config?.[field.key] ?? field.default;
         if (value === undefined || value === null || String(value).trim() === '') {
           diag(diagnostics, 'error', 'flow.required-field', `${def.title}: "${field.label}" is required.`, node.id, script.id);
         }
       }
-      if (!COMPILER_SPECIALS.has(def.special) && def.operation && !RUNTIME_OPERATIONS.has(def.operation) && !COMPILER_OPERATIONS.has(def.type)) {
+      if (!COMPILER_SPECIALS.has(def.special) && def.operation && !RUNTIME_OPERATIONS.has(def.operation) && !COMPILER_OPERATIONS.has(def.operation)) {
         diag(diagnostics, 'error', 'flow.missing-operation', `${def.title} uses “${def.operation}”, which the runtime does not implement. Update Cascade or replace this node.`, node.id, script.id);
       }
       if (def.special === 'comment' && node.config?.text) { /* comments are intentionally inert */ }
@@ -255,8 +255,8 @@ function runValidation(content, project, diagnostics) {
         continue;
       }
       const key = `${to.id}:${edge.to.pin}`;
-      if (incoming.has(key)) diag(diagnostics, 'error', 'flow.multiple-inputs', `An input pin has more than one incoming connection.`, to.id, script.id);
-      incoming.set(key, edge);
+      if (!fromExec && incoming.has(key)) diag(diagnostics, 'error', 'flow.multiple-inputs', `A data input pin has more than one incoming connection.`, to.id, script.id);
+      if (!fromExec) incoming.set(key, edge);
       if (!compatible(fromPin.type, toPin.type)) {
         diag(diagnostics, 'error', 'flow.type-mismatch', `Cannot connect ${fromPin.type} "${fromPin.label}" to ${toPin.type} "${toPin.label}".`, to.id, script.id,
           'Insert a Convert Type node or change the destination pin.');
@@ -314,6 +314,8 @@ function runValidation(content, project, diagnostics) {
     }
     const dataCycles = findDataCycles(script);
     for (const cycle of dataCycles) diag(diagnostics, 'error', 'flow.data-cycle', `Data nodes form a cycle: ${cycle.map((id) => nodes.find((n) => n.id === id)?.type || id).join(' → ')}.`, cycle[0], script.id);
+    const execCycles = findExecCycles(script);
+    for (const cycle of execCycles) diag(diagnostics, 'error', 'flow.exec-cycle', `Execution loops back without a loop node: ${cycle.map((id) => nodes.find((n) => n.id === id)?.type || id).join(' → ')}. Use While/For Each or Break to exit.`, cycle[0], script.id);
     if (script.type === 'command' && script.command?.kind === 'slash' && asArray(script.command?.options).length > 25) {
       diag(diagnostics, 'error', 'flow.too-many-options', 'Discord allows at most 25 options on a slash command.', null, script.id);
     }
@@ -457,6 +459,40 @@ function findDataCycles(script) {
   return cycles;
 }
 
+function findExecCycles(script) {
+  const nodes = script.graph?.nodes || [];
+  const edges = script.graph?.edges || [];
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  const adjacency = new Map();
+  for (const edge of edges) {
+    const from = byId.get(edge.from?.node);
+    if (!from) continue;
+    const pin = pinsOf(from, script).outputs.find((item) => item.id === edge.from.pin);
+    if (pin?.kind !== EXEC) continue;
+    const list = adjacency.get(edge.from.node) || [];
+    list.push(edge.to.node);
+    adjacency.set(edge.from.node, list);
+  }
+  const state = new Map();
+  const stack = [];
+  const cycles = [];
+  const visit = (id) => {
+    if (state.get(id) === 1) {
+      const start = stack.indexOf(id);
+      if (start >= 0) cycles.push([...stack.slice(start), id]);
+      return;
+    }
+    if (state.get(id) === 2) return;
+    state.set(id, 1);
+    stack.push(id);
+    for (const next of adjacency.get(id) || []) visit(next);
+    stack.pop();
+    state.set(id, 2);
+  };
+  for (const node of nodes) visit(node.id);
+  return cycles;
+}
+
 function loopMeta(script) {
   const nodes = script.graph.nodes || [];
   const edges = script.graph.edges || [];
@@ -507,7 +543,7 @@ function compileScript(script, project, diagnostics, codeMap, index = 0) {
     const type = nodeDef(byId.get(id))?.type;
     return type === 'while-loop' ? 'check' : type === 'for-loop' ? 'for' : 'iter';
   };
-  const fallback = (node) => (back.has(node.id) ? `${node.id}#${loopPhase(back.get(node.id))}` : null);
+  const fallback = (node) => (back.has(node.id) ? `${back.get(node.id)}#${loopPhase(back.get(node.id))}` : null);
   const pcExpr = (id) => (id ? literal(id) : 'null');
   const goExpr = (node, pin = 'next') => {
     const list = targets(node, pin).map((id) => literal(id));
@@ -614,17 +650,29 @@ function compileScript(script, project, diagnostics, codeMap, index = 0) {
   builder.push('  async function __data(__id) {');
   builder.push('    if (__id in __dataCache) return __dataCache[__id];');
   builder.push('    switch (__id) {');
+  // Reads of mutable state must not be memoised inside one flow run: a loop
+  // that increments a variable and reads it again has to observe the new value.
+  const __hasLoops = nodes.some((node) => nodeDef(node)?.special === 'loop');
+  const UNCACHED = new Set(['data.varGet', 'data.varInc', 'data.varDelete', 'script.callFunction', 'script.useFromMain', 'bot.info', 'bot.property', 'db.get', 'db.find', 'db.query', 'db.count', 'db.exists', 'db.inspect', 'db.aggregate', 'http.request', 'music.current']);
   for (const node of dataNodes) {
     const def = nodeDef(node);
     if (!def) continue;
     builder.push(`      case ${q(node.id)}:`);
+    const __uncached = __hasLoops || UNCACHED.has(def.operation);
     if (def.operation === 'script.callFunction') {
       // The runtime resolves Function scripts plus legacy JS functions.
-      builder.push(`        __dataCache[__id] = await __flow.callFunction(__ctx, ${q(node.config?.name || '')}, ${argsExpr(node)});`);
+      if (__uncached) {
+        builder.push(`        return await __flow.callFunction(__ctx, ${q(node.config?.name || '')}, ${argsExpr(node)});`);
+      } else {
+        builder.push(`        __dataCache[__id] = await __flow.callFunction(__ctx, ${q(node.config?.name || '')}, ${argsExpr(node)});`);
+        builder.push('        return __dataCache[__id];');
+      }
+    } else if (__uncached) {
+      builder.push(`        return await __flow.op(__ctx, ${q(def.operation)}, ${argsExpr(node)});`);
     } else {
       builder.push(`        __dataCache[__id] = await __flow.op(__ctx, ${q(def.operation)}, ${argsExpr(node)});`);
+      builder.push('        return __dataCache[__id];');
     }
-    builder.push('        return __dataCache[__id];');
   }
   builder.push('      default: throw new Error(`Unknown data node ${__id}`);');
   builder.push('    }');
@@ -654,7 +702,7 @@ function compileScript(script, project, diagnostics, codeMap, index = 0) {
       builder.push(`        __pc = ${goExpr(node)};`);
       builder.push('        break;');
     } else if (def.special === 'branch') {
-      builder.push(`        { const __condition = await (${pinExpr(node, 'condition')}); __pc = __condition ? ${pcExpr(target(node, 'true'))} : ${pcExpr(target(node, 'false'))}; }`);
+      builder.push(`        { const __condition = await (${pinExpr(node, 'condition')}); __pc = __condition ? ${pcExpr(target(node, 'true'))} : ${pcExpr(target(node, 'false') || fallback(node))}; }`);
       builder.push('        break;');
     } else if (def.type === 'command-permission' || def.type === 'command-cooldown') {
       builder.push(`        __v[${q(node.id)}] = (await __flow.op(__ctx, ${q(def.operation)}, ${argsExpr(node)})) || {};`);
@@ -669,7 +717,7 @@ function compileScript(script, project, diagnostics, codeMap, index = 0) {
         const keyword = i === 0 ? 'if' : 'else if';
         builder.push(`          ${keyword} (__switch == ${literal(node.config?.[pin] ?? defaultFor(node, pin) ?? '')}) __pc = ${pcExpr(target(node, pin))};`);
       }
-      builder.push(`          else __pc = ${pcExpr(target(node, 'default'))}; }`);
+      builder.push(`          else __pc = ${pcExpr(target(node, 'default') || fallback(node))}; }`);
       builder.push('        break;');
     } else if (def.special === 'sequence') {
       const ordered = ['one', 'two', 'three'].flatMap((pin) => targets(node, pin));
