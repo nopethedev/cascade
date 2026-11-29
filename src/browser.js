@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -23,8 +24,146 @@ const MAX_VIEWPORT = { width: 2560, height: 1600 };
 const MIN_VIEWPORT = { width: 320, height: 240 };
 const FRAME_QUALITY = Math.max(20, Math.min(90, Number(process.env.CASCADE_BROWSER_QUALITY) || 62));
 const START_URL = process.env.CASCADE_BROWSER_HOME || 'about:blank';
+/* new: Chromium's new headless mode (the full browser, not the headless shell).
+   shell: Playwright's legacy headless. 0/headful: a real window on a display
+   (Xvfb works) for sites that only trust a visible browser. */
+const HEADLESS_MODE = String(process.env.CASCADE_BROWSER_HEADLESS || 'new').trim().toLowerCase();
+const BASE_ARGS = [
+  '--no-sandbox',
+  '--disable-dev-shm-usage',
+  '--disable-gpu-sandbox',
+  '--no-first-run',
+  '--no-default-browser-check',
+  '--disable-background-timer-throttling',
+  '--disable-renderer-backgrounding',
+  '--disable-backgrounding-occluded-windows',
+  '--autoplay-policy=no-user-gesture-required',
+  '--ignore-gpu-blocklist',
+  '--enable-unsafe-swiftshader',
+  '--enable-webgl',
+  '--lang=en-US,en',
+  /* Avoid the "Chrome is being controlled by automated software" surface and
+     the flag bot checks look for first. */
+  '--disable-blink-features=AutomationControlled',
+  `--window-size=${DEFAULT_VIEWPORT.width},${DEFAULT_VIEWPORT.height}`,
+];
 
 const sessions = new Map();
+
+/* -------------------------------------------------------------------------- */
+/* Audio                                                                      */
+/* -------------------------------------------------------------------------- */
+
+const AUDIO_RATE = 48000;
+const AUDIO_CHANNELS = 2;
+const AUDIO_ENABLED = String(process.env.CASCADE_BROWSER_AUDIO || '1') !== '0';
+const FFMPEG_PATH = process.env.FFMPEG_PATH || 'ffmpeg';
+/* ffmpeg input override: a file (looped) or any other ffmpeg input string. The
+   default is the PulseAudio monitor of the null sink Chromium plays into. */
+const AUDIO_SOURCE = String(process.env.CASCADE_BROWSER_AUDIO_SOURCE || '').trim();
+const AUDIO_SINK = 'cascade';
+
+let pulsePromise = null;
+
+function audioUnavailable(reason) {
+  return { available: false, reason };
+}
+
+/** Start one PulseAudio daemon with a null sink; Chromium plays into it and
+ *  ffmpeg reads the monitor, which gives us the tab's audio without a speaker. */
+async function ensurePulse() {
+  if (process.env.PULSE_SERVER) return process.env.PULSE_SERVER;
+  if (pulsePromise) return pulsePromise;
+  pulsePromise = (async () => {
+    const root = process.getuid?.() === 0;
+    const runtime = root ? '/run/pulse' : path.join('/tmp', `cascade-pulse-${process.getuid?.() ?? 'user'}`);
+    await fsp.mkdir(runtime, { recursive: true, mode: 0o700 });
+    const socket = path.join(runtime, 'native');
+    const env = { ...process.env, PULSE_RUNTIME_PATH: runtime, XDG_RUNTIME_DIR: runtime };
+    const child = spawn('pulseaudio', [
+      '-n', '--daemonize=no', '--exit-idle-time=-1', '--log-target=stderr',
+      ...(root ? ['--system', `--system-runtime-path=${runtime}`] : []),
+      `--load=module-null-sink sink_name=${AUDIO_SINK}`,
+      `--load=module-native-protocol-unix socket=${socket}`,
+    ], { env, stdio: ['ignore', 'ignore', 'ignore'] });
+    child.on('error', () => { pulsePromise = null; });
+    child.unref?.();
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      if (fs.existsSync(socket)) return `unix:${socket}`;
+      if (child.exitCode !== null) return null;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return null;
+  })().catch(() => null);
+  const server = await pulsePromise;
+  if (!server) pulsePromise = null;
+  return server;
+}
+
+/** Audio for pages is captured to raw 48 kHz stereo PCM and broadcast next to
+ *  the video frames; the client plays it through an AudioWorklet. */
+async function startAudio(session) {
+  if (!AUDIO_ENABLED) {
+    session.audio = audioUnavailable('Audio is disabled by CASCADE_BROWSER_AUDIO=0.');
+    return;
+  }
+  let inputArgs;
+  let env = process.env;
+  if (AUDIO_SOURCE) {
+    /* -re paces file sources at real time; without it a short clip is decoded
+       as fast as the disk allows and floods the socket. */
+    const loop = fs.existsSync(AUDIO_SOURCE) ? ['-re', '-stream_loop', '-1'] : [];
+    inputArgs = [...loop, '-i', AUDIO_SOURCE];
+  } else {
+    const server = await ensurePulse();
+    if (!server) {
+      session.audio = audioUnavailable('Audio needs PulseAudio (apk add pulseaudio) on the server.');
+      return;
+    }
+    env = { ...process.env, PULSE_SERVER: server };
+    inputArgs = ['-f', 'pulse', '-i', `${AUDIO_SINK}.monitor`];
+  }
+
+  const proc = spawn(FFMPEG_PATH, [
+    '-hide_banner', '-loglevel', 'error', '-nostdin', ...inputArgs,
+    '-ac', String(AUDIO_CHANNELS), '-ar', String(AUDIO_RATE), '-f', 's16le', 'pipe:1',
+  ], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+
+  session.audio = { available: true, sampleRate: AUDIO_RATE, channels: AUDIO_CHANNELS };
+  session.audioProc = proc;
+
+  proc.stdout.on('data', (chunk) => {
+    if (!session.clients.size) return;
+    for (const client of session.clients) {
+      if (client.readyState === client.OPEN) {
+        try {
+          client.send(chunk, { binary: true });
+        } catch {
+          /* socket vanished mid-chunk */
+        }
+      }
+    }
+  });
+  proc.stderr.on('data', () => {});
+  proc.on('error', () => {
+    session.audio = audioUnavailable('ffmpeg is not installed on the server.');
+    session.audioProc = null;
+    broadcast(session, { type: 'audio-unavailable', reason: session.audio.reason });
+  });
+  proc.on('exit', () => {
+    session.audioProc = null;
+  });
+}
+
+function stopAudio(session) {
+  if (!session.audioProc) return;
+  try {
+    session.audioProc.kill('SIGKILL');
+  } catch {
+    /* already gone */
+  }
+  session.audioProc = null;
+}
 
 /* -------------------------------------------------------------------------- */
 /* Tokens                                                                     */
@@ -127,6 +266,105 @@ function downloadDir(userId) {
   return path.join(dataDir(), 'browser', 'downloads', `user-${String(userId).replace(/[^a-zA-Z0-9_-]/g, '')}`);
 }
 
+function bookmarkFile(userId) {
+  return path.join(dataDir(), 'browser', 'bookmarks', `user-${String(userId).replace(/[^a-zA-Z0-9_-]/g, '')}.json`);
+}
+
+/** A bookmark is just an id derived from the URL plus a title. */
+export function normalizeBookmark(input) {
+  const url = normalizeBrowserUrl(input?.url);
+  if (!url) return null;
+  const title = String(input?.title || '').trim().replace(/\s+/g, ' ').slice(0, 120) || url;
+  const id = crypto.createHash('sha1').update(url).digest('hex').slice(0, 12);
+  return { id, url, title };
+}
+
+export async function readBookmarks(userId) {
+  try {
+    const raw = await fsp.readFile(bookmarkFile(userId), 'utf8');
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((entry) => entry && entry.id && entry.url).slice(0, 200) : [];
+  } catch {
+    return [];
+  }
+}
+
+const PROXY_PROTOCOLS = new Set(['http:', 'https:', 'socks4:', 'socks5:']);
+
+function proxyFile(userId) {
+  return path.join(dataDir(), 'browser', 'proxy', `user-${String(userId).replace(/[^a-zA-Z0-9_-]/g, '')}.json`);
+}
+
+/** Accepts host:port with an optional scheme and credentials (inline or as
+ *  fields). Returns the stored shape, or null when the address is unusable. */
+export function normalizeProxySettings(input) {
+  const raw = String(input?.server ?? '').trim();
+  if (!raw) return null;
+  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `http://${raw}`;
+  let parsed;
+  try {
+    parsed = new URL(withScheme);
+  } catch {
+    return null;
+  }
+  if (!PROXY_PROTOCOLS.has(parsed.protocol) || !parsed.hostname) return null;
+  const port = parsed.port || (parsed.protocol === 'https:' ? '443' : '');
+  if (!port) return null;
+  const username = String(input?.username || parsed.username || '').slice(0, 200);
+  const password = String(input?.password || parsed.password || '').slice(0, 200);
+  const bypass = String(input?.bypass ?? '')
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .slice(0, 20)
+    .join(', ');
+  return { server: `${parsed.protocol}//${parsed.hostname}:${port}`, username, password, bypass };
+}
+
+function proxyView(settings) {
+  if (!settings) return null;
+  return {
+    server: settings.server,
+    username: settings.username || '',
+    bypass: settings.bypass || '',
+    hasPassword: Boolean(settings.password),
+  };
+}
+
+export async function readProxy(userId) {
+  try {
+    const parsed = JSON.parse(await fsp.readFile(proxyFile(userId), 'utf8'));
+    if (parsed?.server) return normalizeProxySettings(parsed) || parsed;
+  } catch {
+    /* no per-user proxy configured */
+  }
+  const envServer = process.env.CASCADE_BROWSER_PROXY;
+  if (envServer) {
+    return normalizeProxySettings({
+      server: envServer,
+      username: process.env.CASCADE_BROWSER_PROXY_USERNAME,
+      password: process.env.CASCADE_BROWSER_PROXY_PASSWORD,
+    });
+  }
+  return null;
+}
+
+async function writeProxy(userId, settings) {
+  const file = proxyFile(userId);
+  if (!settings) {
+    await fsp.rm(file, { force: true });
+    return;
+  }
+  await fsp.mkdir(path.dirname(file), { recursive: true });
+  await fsp.writeFile(file, JSON.stringify(settings, null, 2), { mode: 0o600 });
+}
+
+async function writeBookmarks(userId, bookmarks) {
+  const file = bookmarkFile(userId);
+  await fsp.mkdir(path.dirname(file), { recursive: true });
+  await fsp.writeFile(file, JSON.stringify(bookmarks.slice(0, 200), null, 2));
+}
+
 /* -------------------------------------------------------------------------- */
 /* Session                                                                    */
 /* -------------------------------------------------------------------------- */
@@ -162,6 +400,7 @@ async function emitState(session) {
   } catch {
     /* history is unavailable on about:blank in some builds */
   }
+  const tabs = await listTabs(session).catch(() => []);
   broadcast(session, {
     type: 'state',
     url: session.page.url(),
@@ -169,7 +408,49 @@ async function emitState(session) {
     canGoBack,
     canGoForward,
     viewport: session.viewport,
+    tabs,
   });
+}
+
+function launchVariant(executablePath, mode, proxy, audioEnv = {}) {
+  const args = [...BASE_ARGS];
+  if (proxy?.bypass) args.push(`--proxy-bypass-list=${proxy.bypass.split(/\s*,\s*/).join(';')}`);
+  const base = {
+    executablePath,
+    viewport: { ...DEFAULT_VIEWPORT },
+    acceptDownloads: true,
+    args,
+    env: { ...process.env, ...audioEnv },
+    ...(proxy?.server
+      ? { proxy: { server: proxy.server, username: proxy.username || undefined, password: proxy.password || undefined } }
+      : {}),
+  };
+  if (mode === 'shell' || mode === 'legacy') return { ...base, headless: true };
+  if (mode === 'headful' || mode === '0' || mode === 'false') {
+    return { ...base, headless: false, ignoreDefaultArgs: ['--enable-automation'] };
+  }
+  return {
+    ...base,
+    headless: false,
+    ignoreDefaultArgs: ['--headless', '--enable-automation'],
+    args: [...BASE_ARGS, '--headless=new'],
+  };
+}
+
+async function launchWithMode(userId, executablePath, mode, proxy, audioEnv) {
+  const context = await chromium.launchPersistentContext(profileDir(userId), launchVariant(executablePath, mode, proxy, audioEnv));
+  /* Sites commonly gate captchas on this flag; a real interactive Chromium
+     reports false, so match it inside every frame. */
+  await context.addInitScript(() => {
+    try {
+      Object.defineProperty(navigator, 'webdriver', { get: () => false, configurable: true });
+    } catch {
+      /* older engines keep the native value */
+    }
+  }).catch(() => {});
+  const page = context.pages()[0] || (await context.newPage());
+  page.setDefaultTimeout(30000);
+  return { context, page };
 }
 
 async function launchContext(userId) {
@@ -180,50 +461,65 @@ async function launchContext(userId) {
     throw error;
   }
   await fsp.mkdir(profileDir(userId), { recursive: true });
-  const context = await chromium.launchPersistentContext(profileDir(userId), {
-    executablePath,
-    headless: true,
-    viewport: { ...DEFAULT_VIEWPORT },
-    acceptDownloads: true,
-    args: [
-      '--no-sandbox',
-      '--disable-dev-shm-usage',
-      '--disable-gpu-sandbox',
-      '--no-first-run',
-      '--no-default-browser-check',
-      '--disable-background-timer-throttling',
-      '--disable-renderer-backgrounding',
-      '--disable-backgrounding-occluded-windows',
-      '--autoplay-policy=no-user-gesture-required',
-      '--ignore-gpu-blocklist',
-      '--enable-unsafe-swiftshader',
-      '--enable-webgl',
-      `--window-size=${DEFAULT_VIEWPORT.width},${DEFAULT_VIEWPORT.height}`,
-    ],
-  });
-  const page = context.pages()[0] || (await context.newPage());
-  page.setDefaultTimeout(30000);
-  return { context, page };
+  const proxy = await readProxy(userId);
+  /* Chromium plays into the capture sink, not a physical device. */
+  let audioEnv = {};
+  if (AUDIO_ENABLED && !AUDIO_SOURCE) {
+    const server = await ensurePulse();
+    if (server) audioEnv = { PULSE_SERVER: server, PULSE_SINK: AUDIO_SINK };
+  }
+  if (HEADLESS_MODE === 'shell' || HEADLESS_MODE === 'legacy') {
+    return launchWithMode(userId, executablePath, 'shell', proxy, audioEnv);
+  }
+  if (HEADLESS_MODE === 'headful' || HEADLESS_MODE === '0' || HEADLESS_MODE === 'false') {
+    return launchWithMode(userId, executablePath, 'headful', proxy, audioEnv);
+  }
+  try {
+    return await launchWithMode(userId, executablePath, 'new', proxy, audioEnv);
+  } catch {
+    /* Builds without new headless fall back to the legacy shell. */
+    return launchWithMode(userId, executablePath, 'shell', proxy, audioEnv);
+  }
 }
 
-async function createSession(userId) {
-  const { context, page } = await launchContext(userId);
-  const cdp = await context.newCDPSession(page);
-  const session = {
-    userId: String(userId),
-    context,
-    page,
-    cdp,
-    clients: new Set(),
-    viewport: { ...DEFAULT_VIEWPORT },
-    screencasting: false,
-    lastUsed: Date.now(),
-    idleTimer: null,
-  };
-  sessions.set(session.userId, session);
+/** Rewrite the "HeadlessChrome" product token so challenge scripts see the
+ *  same UA a normal Chromium install sends. */
+async function applyUserAgent(session, page) {
+  try {
+    const cdp = await ensureCdp(session, page);
+    const ua = await cdp.send('Runtime.evaluate', { expression: 'navigator.userAgent', returnByValue: true })
+      .then((result) => result?.result?.value || '')
+      .catch(() => '');
+    const cleaned = String(ua || '').replace(/HeadlessChrome/g, 'Chrome');
+    if (!cleaned || cleaned === ua) return;
+    await cdp.send('Emulation.setUserAgentOverride', { userAgent: cleaned }).catch(() => {});
+  } catch {
+    /* the page may have closed already */
+  }
+}
 
+function tabIdFor(session, page) {
+  let id = session.tabIds.get(page);
+  if (!id) {
+    session.nextTabId += 1;
+    id = `tab-${session.nextTabId}`;
+    session.tabIds.set(page, id);
+  }
+  session.tabs.set(id, page);
+  return id;
+}
+
+async function ensureCdp(session, page) {
+  const existing = session.cdps.get(page);
+  if (existing) return existing;
+  const cdp = await session.context.newCDPSession(page);
+  session.cdps.set(page, cdp);
   cdp.on('Page.screencastFrame', (frame) => {
     session.lastUsed = Date.now();
+    if (page !== session.page) {
+      cdp.send('Page.screencastFrameAck', { sessionId: frame.sessionId }).catch(() => {});
+      return;
+    }
     if (session.clients.size) {
       broadcast(session, {
         type: 'frame',
@@ -234,11 +530,47 @@ async function createSession(userId) {
     }
     cdp.send('Page.screencastFrameAck', { sessionId: frame.sessionId }).catch(() => {});
   });
+  return cdp;
+}
 
-  const stateEvents = ['load', 'domcontentloaded'];
-  for (const eventName of stateEvents) page.on(eventName, () => emitState(session));
+async function listTabs(session) {
+  const pages = session.context.pages().filter((page) => !page.isClosed());
+  const tabs = [];
+  for (const page of pages) {
+    const id = tabIdFor(session, page);
+    let title = '';
+    try {
+      title = await page.title();
+    } catch {
+      title = '';
+    }
+    tabs.push({ id, url: page.url(), title, active: page === session.page });
+  }
+  return tabs;
+}
+
+async function broadcastTabs(session) {
+  const tabs = await listTabs(session).catch(() => []);
+  broadcast(session, { type: 'tabs', tabs });
+  return tabs;
+}
+
+function attachPage(session, page) {
+  if (session.attached.has(page)) return;
+  session.attached.add(page);
+  tabIdFor(session, page);
+  page.setDefaultTimeout(30000);
+  applyUserAgent(session, page);
+
+  for (const eventName of ['load', 'domcontentloaded']) page.on(eventName, () => emitState(session));
   page.on('framenavigated', (frame) => {
     if (frame === page.mainFrame()) emitState(session);
+  });
+  page.on('close', () => {
+    const id = session.tabIds.get(page);
+    if (id) session.tabs.delete(id);
+    session.cdps.delete(page);
+    broadcastTabs(session);
   });
   page.on('dialog', async (dialog) => {
     broadcast(session, { type: 'dialog', kind: dialog.type(), message: dialog.message() });
@@ -264,7 +596,83 @@ async function createSession(userId) {
     broadcast(session, { type: 'error', error: 'The browser tab crashed. Reopen the session.' });
     closeSession(session.userId);
   });
+}
 
+/** Switch the stream and input target to another tab. */
+async function activateTab(session, id) {
+  const target = session.tabs.get(String(id));
+  if (!target || target.isClosed() || target === session.page) return false;
+  await stopScreencast(session);
+  session.page = target;
+  session.cdp = await ensureCdp(session, target);
+  await startScreencast(session);
+  return true;
+}
+
+async function newTab(session, url) {
+  const page = await session.context.newPage();
+  attachPage(session, page);
+  await activateTab(session, tabIdFor(session, page));
+  const target = normalizeBrowserUrl(url) || (START_URL === 'about:blank' ? 'about:blank' : START_URL);
+  await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
+  await emitState(session);
+  return tabIdFor(session, page);
+}
+
+async function closeTab(session, id) {
+  const target = session.tabs.get(String(id));
+  if (!target || target.isClosed()) return;
+  const wasActive = target === session.page;
+  await target.close().catch(() => {});
+  session.tabs.delete(String(id));
+  if (!wasActive) {
+    await broadcastTabs(session);
+    return;
+  }
+  const remaining = [...session.tabs.values()].filter((page) => !page.isClosed());
+  if (remaining.length) {
+    await stopScreencast(session);
+    session.page = remaining[0];
+    session.cdp = await ensureCdp(session, session.page);
+    await startScreencast(session);
+    await emitState(session);
+  } else {
+    await newTab(session);
+  }
+}
+
+async function createSession(userId) {
+  const { context, page } = await launchContext(userId);
+  const session = {
+    userId: String(userId),
+    context,
+    page,
+    cdp: null,
+    clients: new Set(),
+    viewport: { ...DEFAULT_VIEWPORT },
+    screencasting: false,
+    lastUsed: Date.now(),
+    idleTimer: null,
+    tabs: new Map(),
+    tabIds: new WeakMap(),
+    cdps: new WeakMap(),
+    attached: new WeakSet(),
+    nextTabId: 0,
+    audio: null,
+    audioProc: null,
+  };
+  sessions.set(session.userId, session);
+
+  for (const existing of context.pages()) attachPage(session, existing);
+  if (!context.pages().includes(page)) attachPage(session, page);
+  context.on('page', (opened) => {
+    attachPage(session, opened);
+    broadcastTabs(session);
+  });
+
+  session.cdp = await ensureCdp(session, page);
+  tabIdFor(session, page);
+  await startAudio(session);
   return session;
 }
 
@@ -288,6 +696,7 @@ export async function closeSession(userId) {
   if (!session) return false;
   sessions.delete(key);
   if (session.idleTimer) clearTimeout(session.idleTimer);
+  stopAudio(session);
   session.screencasting = false;
   for (const client of session.clients) {
     try {
@@ -519,6 +928,15 @@ async function handleMessage(session, message) {
     case 'resize':
       await applyViewport(session, message.width, message.height);
       return;
+    case 'tab-new':
+      await newTab(session, message.url);
+      return;
+    case 'tab-close':
+      await closeTab(session, message.id);
+      return;
+    case 'tab-activate':
+      if (await activateTab(session, message.id)) await emitState(session);
+      return;
     case 'mouse':
       await dispatchMouse(session, message);
       return;
@@ -563,7 +981,7 @@ export function createBrowserRouter() {
     });
   });
 
-  router.get('/api/browser/status', requireLogin, (req, res) => {
+  router.get('/api/browser/status', requireLogin, wrap(async (req, res) => {
     const session = sessions.get(String(req.user.id));
     res.setHeader('Cache-Control', 'no-store');
     res.json({
@@ -572,14 +990,63 @@ export function createBrowserRouter() {
       url: session?.page && !session.page.isClosed() ? session.page.url() : null,
       viewport: session?.viewport || DEFAULT_VIEWPORT,
       clients: session?.clients.size || 0,
+      tabs: session ? (await listTabs(session).catch(() => [])).length : 0,
+      proxy: proxyView(await readProxy(req.user.id)),
+      audio: session?.audio || { enabled: AUDIO_ENABLED },
     });
-  });
+  }));
+
+  router.get('/api/browser/proxy', requireLogin, wrap(async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ proxy: proxyView(await readProxy(req.user.id)) });
+  }));
+
+  router.post('/api/browser/proxy', requireLogin, wrap(async (req, res) => {
+    const settings = normalizeProxySettings(req.body);
+    if (!settings) {
+      return res.status(400).json({ error: 'Enter a proxy such as http://host:8080 or socks5://host:1080.' });
+    }
+    await writeProxy(req.user.id, settings);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ proxy: proxyView(settings), restartRequired: true });
+  }));
+
+  router.delete('/api/browser/proxy', requireLogin, wrap(async (req, res) => {
+    await writeProxy(req.user.id, null);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ proxy: proxyView(await readProxy(req.user.id)), restartRequired: true });
+  }));
 
   router.post('/api/browser/token', requireLogin, (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!resolveExecutable()) return res.status(501).json({ error: browserAvailability().hint });
     res.json({ token: issueBrowserToken(req.user.id), expiresIn: TOKEN_TTL_MS });
   });
+
+  router.get('/api/browser/bookmarks', requireLogin, wrap(async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ bookmarks: await readBookmarks(req.user.id) });
+  }));
+
+  router.post('/api/browser/bookmarks', requireLogin, wrap(async (req, res) => {
+    const entry = normalizeBookmark(req.body);
+    if (!entry) return res.status(400).json({ error: 'Only http(s) pages can be bookmarked.' });
+    const bookmarks = await readBookmarks(req.user.id);
+    const next = bookmarks.some((item) => item.url === entry.url)
+      ? bookmarks
+      : [...bookmarks, entry];
+    await writeBookmarks(req.user.id, next);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ bookmarks: next, added: entry });
+  }));
+
+  router.delete('/api/browser/bookmarks/:id', requireLogin, wrap(async (req, res) => {
+    const bookmarks = await readBookmarks(req.user.id);
+    const next = bookmarks.filter((item) => item.id !== String(req.params.id));
+    await writeBookmarks(req.user.id, next);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ bookmarks: next });
+  }));
 
   router.post('/api/browser/restart', requireLogin, wrap(async (req, res) => {
     await closeSession(req.user.id);
@@ -646,7 +1113,11 @@ export function startBrowserServer(httpServer) {
       viewport: session.viewport,
       url: session.page.url(),
       limit: MAX_VIEWPORT,
+      audio: session.audio || (AUDIO_ENABLED ? null : audioUnavailable('Audio is disabled on the server.')),
     });
+    if (session.audio?.available) {
+      send(ws, { type: 'audio', sampleRate: session.audio.sampleRate, channels: session.audio.channels });
+    }
 
     ws.on('message', async (data, isBinary) => {
       if (isBinary) return;

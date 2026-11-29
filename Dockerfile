@@ -16,13 +16,14 @@ RUN apk del .build-deps
 # Cascade Browser drives a real Chromium through playwright-core. The Alpine
 # package avoids Playwright's own browser download and works with the same
 # protocol; fonts cover pages that rely on system faces.
-RUN apk add --no-cache ffmpeg fontconfig ttf-dejavu chromium && rm -rf /var/cache/apk/*
+RUN apk add --no-cache ffmpeg fontconfig ttf-dejavu chromium pulseaudio && rm -rf /var/cache/apk/*
 
 COPY . .
 RUN mkdir -p data/uploads
 ENV PORT=3000 HOST=0.0.0.0 SERVER_MODE=main \
     FFMPEG_PATH=/usr/bin/ffmpeg \
     FFPROBE_PATH=/usr/bin/ffprobe \
-    CASCADE_BROWSER_EXECUTABLE=/usr/bin/chromium-browser
+    CASCADE_BROWSER_EXECUTABLE=/usr/bin/chromium-browser \
+    CASCADE_BROWSER_AUDIO=1
 EXPOSE 3000
 CMD ["node", "src/index.js"]

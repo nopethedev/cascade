@@ -13,6 +13,11 @@ const cursor = $('cb-cursor');
 const backBtn = document.querySelector('[data-cb="back"]');
 const forwardBtn = document.querySelector('[data-cb="forward"]');
 const lockBtn = $('cb-lock');
+const tabList = $('cb-tablist');
+const newTabBtn = $('cb-newtab');
+const bookmarkBar = $('cb-bookmarks');
+const starBtn = $('cb-star');
+const audioBtn = $('cb-audio');
 
 let socket = null;
 let token = '';
@@ -28,6 +33,56 @@ let heldButtons = 0;
 let resizeTimer = 0;
 let lastViewport = { width: 0, height: 0 };
 let toastTimer = 0;
+let tabs = [];
+let bookmarks = [];
+let currentUrl = '';
+let pendingMove = null;
+let moveFrame = 0;
+let audioInfo = null;
+let audioCtx = null;
+let audioNode = null;
+let audioGain = null;
+let audioBytes = 0;
+let audioMuted = localStorage.getItem('cb-audio-muted') !== '0';
+let audioHinted = false;
+
+const AUDIO_WORKLET = `
+class CascadePcm extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.queue = [];
+    this.index = 0;
+    this.port.onmessage = (event) => {
+      const chunk = event.data;
+      if (!chunk || !chunk.left) return;
+      this.queue.push(chunk);
+      if (this.queue.length > 60) this.queue.shift();
+    };
+  }
+  process(inputs, outputs) {
+    const channels = outputs[0];
+    const frames = channels[0] ? channels[0].length : 128;
+    for (let i = 0; i < frames; i += 1) {
+      let left = 0;
+      let right = 0;
+      if (this.queue.length) {
+        const chunk = this.queue[0];
+        left = chunk.left[this.index] || 0;
+        right = chunk.right ? chunk.right[this.index] || 0 : left;
+        this.index += 1;
+        if (this.index >= chunk.left.length) {
+          this.queue.shift();
+          this.index = 0;
+        }
+      }
+      channels[0][i] = left;
+      if (channels[1]) channels[1][i] = right;
+    }
+    return true;
+  }
+}
+registerProcessor('cascade-pcm', CascadePcm);
+`;
 
 const setStatus = (text) => { if (statusEl) statusEl.textContent = text; };
 
@@ -201,20 +256,32 @@ stage.addEventListener('pointerdown', (event) => {
   pressRemote(name, true, event);
 });
 
+/* One move per painted frame keeps motion smooth without flooding the socket;
+   challenge widgets (sliders, "verify you are human" boxes) need the full path
+   of the pointer, not just the final position. */
+function queueMove(payload) {
+  pendingMove = payload;
+  if (moveFrame) return;
+  moveFrame = requestAnimationFrame(() => {
+    moveFrame = 0;
+    const next = pendingMove;
+    pendingMove = null;
+    if (next) send({ type: 'mouse', action: 'move', ...next });
+  });
+}
+
 stage.addEventListener('pointermove', (event) => {
   if (locked) {
     send({ type: 'move-relative', dx: event.movementX || 0, dy: event.movementY || 0 });
     return;
   }
-  if (!event.buttons && !event.pointerType) return;
-  if (event.pointerType === 'mouse' && !event.buttons) {
-    /* Hover still needs the remote cursor to move for menus and tooltips. */
-    const point = remotePoint(event);
-    send({ type: 'mouse', action: 'move', x: point.x, y: point.y, buttons: 0, modifiers: modifiers(event) });
-    return;
-  }
   const point = remotePoint(event);
-  send({ type: 'mouse', action: 'move', x: point.x, y: point.y, buttons: heldButtons, modifiers: modifiers(event) });
+  queueMove({
+    x: point.x,
+    y: point.y,
+    buttons: event.pointerType === 'mouse' && !event.buttons ? 0 : heldButtons,
+    modifiers: modifiers(event),
+  });
 });
 
 function releasePointer(event) {
@@ -261,6 +328,7 @@ document.addEventListener('keydown', (event) => {
     if (BLOCKED_COMBOS.has(key) && !event.shiftKey) return;
   }
   if (!locked && event.key === 'Escape') return;
+  if (event.altKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) return;
   event.preventDefault();
   const printable = event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey;
   send({
@@ -284,6 +352,348 @@ stage.addEventListener('paste', (event) => {
   if (!text) return;
   event.preventDefault();
   send({ type: 'text', text });
+});
+
+/* ---------------------------------------------------------------- tabs */
+
+function paintIcons(root) {
+  try {
+    window.cascadePaintIcons?.(root);
+  } catch {
+    /* icons are decorative */
+  }
+}
+
+function tabLabel(tab) {
+  if (tab.title) return tab.title;
+  if (!tab.url || tab.url === 'about:blank') return 'New tab';
+  try {
+    return new URL(tab.url).hostname || tab.url;
+  } catch {
+    return tab.url;
+  }
+}
+
+function renderTabs(next) {
+  tabs = Array.isArray(next) ? next : tabs;
+  if (!tabList) return;
+  tabList.innerHTML = '';
+  for (const tab of tabs) {
+    const item = document.createElement('div');
+    item.className = `cb-tab${tab.active ? ' active' : ''}`;
+    item.dataset.tab = tab.id;
+    item.setAttribute('role', 'tab');
+    item.setAttribute('aria-selected', tab.active ? 'true' : 'false');
+    item.tabIndex = 0;
+    item.title = tab.url || 'New tab';
+
+    const icon = document.createElement('i');
+    icon.dataset.lucide = 'globe';
+    const label = document.createElement('span');
+    label.className = 'cb-tab-title';
+    label.textContent = tabLabel(tab);
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'cb-tab-close';
+    close.title = 'Close tab';
+    close.setAttribute('aria-label', `Close ${tabLabel(tab)}`);
+    close.innerHTML = '<i data-lucide="x"></i>';
+    close.addEventListener('click', (event) => {
+      event.stopPropagation();
+      send({ type: 'tab-close', id: tab.id });
+    });
+
+    item.append(icon, label, close);
+    item.addEventListener('click', () => send({ type: 'tab-activate', id: tab.id }));
+    item.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      event.preventDefault();
+      send({ type: 'tab-activate', id: tab.id });
+    });
+    tabList.append(item);
+  }
+  paintIcons(tabList);
+}
+
+newTabBtn?.addEventListener('click', () => send({ type: 'tab-new' }));
+
+/* ------------------------------------------------------------- bookmarks */
+
+function updateStar() {
+  const saved = currentUrl && currentUrl !== 'about:blank'
+    && bookmarks.some((mark) => mark.url === currentUrl);
+  starBtn?.classList.toggle('on', Boolean(saved));
+  if (starBtn) starBtn.title = saved ? 'Remove bookmark' : 'Bookmark this page';
+}
+
+function renderBookmarks() {
+  if (!bookmarkBar) return;
+  bookmarkBar.innerHTML = '';
+  bookmarkBar.hidden = bookmarks.length === 0;
+  for (const mark of bookmarks) {
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.className = 'cb-bookmark';
+    item.title = mark.url;
+    item.innerHTML = '<i data-lucide="bookmark"></i>';
+    const label = document.createElement('span');
+    label.className = 'cb-bookmark-label';
+    label.textContent = mark.title || mark.url;
+    const remove = document.createElement('span');
+    remove.className = 'cb-bookmark-remove';
+    remove.title = 'Remove bookmark';
+    remove.innerHTML = '<i data-lucide="x"></i>';
+    remove.addEventListener('click', (event) => {
+      event.stopPropagation();
+      removeBookmark(mark.id);
+    });
+    item.append(label, remove);
+    item.addEventListener('click', () => send({ type: 'navigate', url: mark.url }));
+    bookmarkBar.append(item);
+  }
+  paintIcons(bookmarkBar);
+  updateStar();
+}
+
+async function loadBookmarks() {
+  try {
+    const response = await fetch('/api/browser/bookmarks', { credentials: 'same-origin' });
+    if (!response.ok) return;
+    bookmarks = (await response.json()).bookmarks || [];
+    renderBookmarks();
+  } catch {
+    /* the browser still works without the bar */
+  }
+}
+
+async function removeBookmark(id) {
+  try {
+    const response = await fetch(`/api/browser/bookmarks/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      credentials: 'same-origin',
+    });
+    if (!response.ok) return;
+    bookmarks = (await response.json()).bookmarks || [];
+    renderBookmarks();
+  } catch {
+    toast('Could not update bookmarks.');
+  }
+}
+
+async function toggleBookmark() {
+  if (!currentUrl || currentUrl === 'about:blank') {
+    toast('Open a page first.');
+    return;
+  }
+  const existing = bookmarks.find((mark) => mark.url === currentUrl);
+  if (existing) {
+    await removeBookmark(existing.id);
+    toast('Bookmark removed');
+    return;
+  }
+  const active = tabs.find((tab) => tab.active);
+  try {
+    const response = await fetch('/api/browser/bookmarks', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: currentUrl, title: active?.title || '' }),
+    });
+    if (!response.ok) {
+      toast('This page cannot be bookmarked.');
+      return;
+    }
+    bookmarks = (await response.json()).bookmarks || [];
+    renderBookmarks();
+    toast('Bookmarked');
+  } catch {
+    toast('Could not save the bookmark.');
+  }
+}
+
+starBtn?.addEventListener('click', toggleBookmark);
+
+/* ---------------------------------------------------------------- proxy */
+
+const proxyPanel = $('cb-proxy-panel');
+const proxyToggle = $('cb-proxy');
+const proxyBadge = $('cb-proxy-badge');
+const proxyForm = $('cb-proxy-form');
+const proxyUrl = $('cb-proxy-url');
+const proxyUser = $('cb-proxy-user');
+const proxyPass = $('cb-proxy-pass');
+const proxyBypass = $('cb-proxy-bypass');
+let proxyState = null;
+
+function renderProxy(state) {
+  proxyState = state || null;
+  const server = proxyState?.server || '';
+  if (proxyBadge) {
+    proxyBadge.hidden = !server;
+    proxyBadge.textContent = server ? `via ${server.replace(/^[a-z0-9+.-]+:\/\//i, '')}` : '';
+  }
+  proxyToggle?.classList.toggle('on', Boolean(server));
+  if (proxyUrl && document.activeElement !== proxyUrl) proxyUrl.value = server;
+  if (proxyBypass && document.activeElement !== proxyBypass) proxyBypass.value = proxyState?.bypass || '';
+  if (proxyUser && document.activeElement !== proxyUser) proxyUser.value = proxyState?.username || '';
+  if (proxyUser) proxyUser.placeholder = proxyState?.hasPassword ? 'Password saved' : 'Optional username';
+  if (proxyPass) proxyPass.value = '';
+}
+
+async function loadProxy() {
+  try {
+    const response = await fetch('/api/browser/proxy', { credentials: 'same-origin' });
+    if (!response.ok) return;
+    renderProxy((await response.json()).proxy);
+  } catch {
+    /* proxy settings are optional */
+  }
+}
+
+proxyToggle?.addEventListener('click', () => {
+  if (!proxyPanel) return;
+  proxyPanel.hidden = !proxyPanel.hidden;
+  if (!proxyPanel.hidden) {
+    loadProxy();
+    proxyUrl?.focus();
+  }
+});
+
+async function applyProxy(method, body) {
+  try {
+    const response = await fetch('/api/browser/proxy', {
+      method,
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      toast(data.error || `Proxy update failed (${response.status}).`);
+      return false;
+    }
+    renderProxy(data.proxy);
+    if (proxyPanel) proxyPanel.hidden = true;
+    toast(data.proxy?.server ? 'Proxy saved — restarting the browser.' : 'Proxy disabled — restarting the browser.');
+    await fetch('/api/browser/restart', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    connect();
+    return true;
+  } catch {
+    toast('Could not update the proxy.');
+    return false;
+  }
+}
+
+proxyForm?.addEventListener('submit', (event) => {
+  event.preventDefault();
+  const server = proxyUrl?.value.trim() || '';
+  if (!server) {
+    toast('Enter a proxy address such as http://host:port.');
+    return;
+  }
+  applyProxy('POST', {
+    server,
+    username: proxyUser?.value.trim() || '',
+    password: proxyPass?.value || '',
+    bypass: proxyBypass?.value.trim() || '',
+  });
+});
+
+document.querySelector('[data-cb="proxy-off"]')?.addEventListener('click', () => applyProxy('DELETE'));
+
+/* ----------------------------------------------------------------- audio */
+
+function setAudioButton() {
+  if (!audioBtn) return;
+  if (!audioInfo) {
+    audioBtn.disabled = true;
+    audioBtn.classList.remove('on');
+    audioBtn.title = 'Audio is not available on the server';
+    return;
+  }
+  audioBtn.disabled = false;
+  const playing = Boolean(audioCtx) && !audioMuted;
+  audioBtn.classList.toggle('on', playing);
+  audioBtn.innerHTML = `<i data-lucide="${playing ? 'volume-2' : 'volume-x'}"></i>`;
+  paintIcons(audioBtn);
+  audioBtn.title = playing ? 'Mute' : 'Sound — click to enable';
+}
+
+async function enableAudio() {
+  if (!audioInfo) return false;
+  if (audioCtx) {
+    await audioCtx.resume().catch(() => {});
+    return true;
+  }
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) {
+    toast('This browser cannot play audio.');
+    return false;
+  }
+  try {
+    audioCtx = new Ctx({ latencyHint: 'interactive' });
+    const url = URL.createObjectURL(new Blob([AUDIO_WORKLET], { type: 'application/javascript' }));
+    await audioCtx.audioWorklet.addModule(url);
+    URL.revokeObjectURL(url);
+    audioNode = new AudioWorkletNode(audioCtx, 'cascade-pcm', { numberOfInputs: 0, outputChannelCount: [2] });
+    audioGain = audioCtx.createGain();
+    audioGain.gain.value = audioMuted ? 0 : 1;
+    audioNode.connect(audioGain).connect(audioCtx.destination);
+    await audioCtx.resume().catch(() => {});
+    return true;
+  } catch {
+    audioCtx = null;
+    audioNode = null;
+    audioGain = null;
+    toast('Audio playback failed to start.');
+    return false;
+  }
+}
+
+function pushPcm(buffer) {
+  if (!audioNode || !audioCtx || audioCtx.state !== 'running') return;
+  const channels = audioInfo?.channels || 2;
+  const samples = new Int16Array(buffer);
+  const frames = Math.floor(samples.length / channels);
+  if (!frames) return;
+  const left = new Float32Array(frames);
+  const right = new Float32Array(frames);
+  for (let i = 0; i < frames; i += 1) {
+    const l = samples[i * channels] / 32768;
+    left[i] = l;
+    right[i] = channels > 1 ? samples[i * channels + 1] / 32768 : l;
+  }
+  audioNode.port.postMessage({ left, right });
+  audioBytes += buffer.byteLength;
+}
+
+function setAudioInfo(info) {
+  if (!info?.available) {
+    audioInfo = null;
+    setAudioButton();
+    if (!audioHinted && info?.reason) {
+      audioHinted = true;
+      toast(info.reason);
+    }
+    return;
+  }
+  audioInfo = { sampleRate: info.sampleRate || 48000, channels: info.channels || 2 };
+  setAudioButton();
+}
+
+audioBtn?.addEventListener('click', async () => {
+  if (!audioInfo) return;
+  if (!audioCtx) {
+    if (!(await enableAudio())) return;
+    audioMuted = false;
+    localStorage.setItem('cb-audio-muted', '0');
+    setAudioButton();
+    return;
+  }
+  audioMuted = !audioMuted;
+  localStorage.setItem('cb-audio-muted', audioMuted ? '1' : '0');
+  if (audioGain) audioGain.gain.value = audioMuted ? 0 : 1;
+  setAudioButton();
 });
 
 /* -------------------------------------------------------------- mouse lock */
@@ -323,6 +733,30 @@ addressBar?.addEventListener('submit', (event) => {
   send({ type: 'navigate', url: value });
   urlInput.blur();
   stage.focus({ preventScroll: true });
+});
+
+/* Chrome-style shortcuts for the app's own tab strip. */
+document.addEventListener('keydown', (event) => {
+  if (!(event.ctrlKey || event.metaKey) || event.altKey) {
+    if (event.altKey && event.key === 'ArrowLeft') {
+      event.preventDefault();
+      send({ type: 'back' });
+    } else if (event.altKey && event.key === 'ArrowRight') {
+      event.preventDefault();
+      send({ type: 'forward' });
+    }
+    return;
+  }
+  const key = event.key.toLowerCase();
+  if (key === 't') {
+    event.preventDefault();
+    send({ type: 'tab-new' });
+  } else if (key === 'w') {
+    const active = tabs.find((tab) => tab.active);
+    if (!active) return;
+    event.preventDefault();
+    send({ type: 'tab-close', id: active.id });
+  }
 });
 
 document.querySelector('[data-cb="back"]')?.addEventListener('click', () => send({ type: 'back' }));
@@ -378,6 +812,7 @@ function handleMessage(message) {
       fitCanvas();
       syncViewport();
       setStatus('Connected');
+      if (message.audio !== undefined) setAudioInfo(message.audio);
       break;
     case 'state': {
       if (document.activeElement !== urlInput) {
@@ -386,8 +821,20 @@ function handleMessage(message) {
       if (message.title) document.title = `${message.title} · Cascade Browser`;
       if (backBtn) backBtn.disabled = !message.canGoBack;
       if (forwardBtn) forwardBtn.disabled = !message.canGoForward;
+      currentUrl = message.url || '';
+      if (Array.isArray(message.tabs)) renderTabs(message.tabs);
+      updateStar();
       break;
     }
+    case 'tabs':
+      renderTabs(message.tabs);
+      break;
+    case 'audio':
+      setAudioInfo({ available: true, ...message });
+      break;
+    case 'audio-unavailable':
+      setAudioInfo({ available: false, reason: message.reason });
+      break;
     case 'notice':
       toast(message.message);
       break;
@@ -456,7 +903,12 @@ async function connect() {
     hideOverlay();
     syncViewport();
   });
+  socket.binaryType = 'arraybuffer';
   socket.addEventListener('message', (event) => {
+    if (event.data instanceof ArrayBuffer) {
+      pushPcm(event.data);
+      return;
+    }
     if (typeof event.data !== 'string') return;
     try { handleMessage(JSON.parse(event.data)); } catch { /* ignore malformed frames */ }
   });
@@ -483,8 +935,18 @@ stage.addEventListener('blur', () => stage.classList.remove('focused'));
 window.__CASCADE_BROWSER__ = {
   connect,
   send,
-  state: () => ({ connected, locked, frame, width: canvas.width, height: canvas.height }),
+  state: () => ({
+    connected,
+    locked,
+    frame,
+    width: canvas.width,
+    height: canvas.height,
+    audio: { available: Boolean(audioInfo), context: audioCtx?.state || 'none', muted: audioMuted, bytes: audioBytes },
+  }),
 };
 
 fitCanvas();
+setAudioButton();
+loadBookmarks();
+loadProxy();
 connect();

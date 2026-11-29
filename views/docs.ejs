@@ -125,19 +125,23 @@ SERVER_MODE=node NODE_ACCESS_KEY=secret docker compose up -d   <span class="cmt"
     <p><span class="code">/browser</span> runs a real headless Chromium for the signed-in account and streams it into the workspace. It is a full browser, not a preview frame: pages can play video, run WebGL games, open dialogs and download files.</p>
     <ul>
       <li><strong>Streaming</strong> uses the DevTools screencast protocol over a WebSocket at <span class="code">/browser/ws</span>; frames are JPEG and adapt to the panel or fullscreen size.</li>
+      <li><strong>Tabs and bookmarks</strong> are real: the tab strip maps to Chromium pages (Ctrl+T, Ctrl+W, click to switch), and the bookmark bar stores the current page per account. They are drawn by Cascade because the screencast carries page pixels only, not the native browser toolbar.</li>
+      <li><strong>Proxy mode</strong> (the waypoints button) routes every request from every tab, frame and subresource through one HTTP/HTTPS/SOCKS proxy, with optional credentials and a bypass list. Pages keep their real URLs and cookies. The setting is stored per account and the browser restarts to apply it. A server-wide default can be set with <span class="code">CASCADE_BROWSER_PROXY</span>.</li>
       <li><strong>Input</strong> forwards mouse, wheel, keyboard and pasted text to the remote page. Downloads are saved under <span class="code">data/browser/downloads/user-&lt;id&gt;</span> and announced in the toolbar.</li>
       <li><strong>First-person games</strong>: enable <em>Mouse lock</em> so pointer movement becomes relative motion for the page's pointer-lock controls; Esc releases it. Fullscreen covers videos and games.</li>
       <li><strong>Cookies and logins persist</strong> per account in <span class="code">data/browser/user-&lt;id&gt;</span>. <em>Clear cookies</em> wipes cookies, local storage, IndexedDB, service workers and cache for the profile; <em>New browser process</em> restarts Chromium while keeping the profile.</li>
       <li><strong>Lifecycle</strong>: one browser per account; it starts on the first connection and closes after 15 idle minutes. The app never accepts <span class="code">file://</span>, <span class="code">chrome://</span> or <span class="code">javascript:</span> addresses.</li>
     </ul>
-    <p>The Docker image installs Alpine's <span class="code">chromium</span>. On a bare host install Chromium and point <span class="code">CASCADE_BROWSER_EXECUTABLE</span> at it (Playwright's own <span class="code">npx playwright install chromium</span> also works).</p>
+    <p>The Docker image installs Alpine's <span class="code">chromium</span>. On a bare host install Chromium and point <span class="code">CASCADE_BROWSER_EXECUTABLE</span> at it (Playwright's own <span class="code">npx playwright install chromium</span> also works). Sign-in and captcha pages work best with Chromium's new headless mode, which is the default; <span class="code">CASCADE_BROWSER_HEADLESS=shell</span> falls back to the legacy headless shell and <span class="code">CASCADE_BROWSER_HEADLESS=headful</span> runs a real window on a display (Xvfb works).</p>
     <pre class="snippet"><span class="cmt"># bare host</span>
 apt install chromium                <span class="cmt"># or apk add chromium</span>
 CASCADE_BROWSER_EXECUTABLE=/usr/bin/chromium npm start
 
 <span class="cmt"># optional tuning</span>
 CASCADE_BROWSER_QUALITY=62           <span class="cmt"># JPEG quality, 20-90</span>
-CASCADE_BROWSER_HOME=https://example.com  <span class="cmt"># blank-tab start page</span></pre>
+CASCADE_BROWSER_HOME=https://example.com  <span class="cmt"># blank-tab start page</span>
+CASCADE_BROWSER_HEADLESS=new         <span class="cmt"># new | shell | headful</span>
+CASCADE_BROWSER_PROXY=http://proxy.example.com:8080  <span class="cmt"># default proxy for every account</span></pre>
     <p class="hint">The stream carries video frames only, so remote audio stays on the server. DRM playback (Widevine) is unavailable in Chromium builds without the proprietary module, and the browser shares the server's network access.</p>
   </div>
 </section>

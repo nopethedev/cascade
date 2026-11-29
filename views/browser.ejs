@@ -2,6 +2,11 @@
 <link rel="stylesheet" href="/public/browser/browser.css" />
 
 <div class="cb" id="cb">
+  <div class="cb-tabs">
+    <div class="cb-tablist" id="cb-tablist" role="tablist" aria-label="Browser tabs"></div>
+    <button class="cb-newtab" id="cb-newtab" type="button" title="New tab (Ctrl+T)" aria-label="New tab"><i data-lucide="plus"></i></button>
+  </div>
+
   <div class="cb-toolbar">
     <a class="cb-icon cb-home" href="/" title="Back to files" aria-label="Back to files"><i data-lucide="chevron-left"></i></a>
     <span class="cb-brand"><i data-lucide="globe"></i><b>BROWSER</b></span>
@@ -17,13 +22,34 @@
       <button type="submit" title="Go" aria-label="Go"><i data-lucide="arrow-right"></i></button>
     </form>
     <div class="cb-group">
+      <button class="cb-icon" type="button" id="cb-star" title="Bookmark this page" aria-label="Bookmark this page"><i data-lucide="star"></i></button>
+      <button class="cb-icon" type="button" id="cb-audio" title="Sound — click to enable" aria-label="Sound"><i data-lucide="volume-x"></i></button>
+      <button class="cb-icon" type="button" id="cb-proxy" title="Proxy mode — route every request through a proxy" aria-label="Proxy mode"><i data-lucide="waypoints"></i></button>
       <button class="cb-icon" type="button" id="cb-lock" title="Mouse lock for first-person games" aria-label="Mouse lock"><i data-lucide="mouse-pointer-click"></i><span>Mouse lock</span></button>
       <button class="cb-icon" type="button" data-cb="fullscreen" title="Fullscreen" aria-label="Fullscreen"><i data-lucide="maximize"></i></button>
       <button class="cb-icon" type="button" data-cb="clear" title="Clear cookies and site data" aria-label="Clear cookies"><i data-lucide="cookie"></i></button>
       <button class="cb-icon" type="button" data-cb="restart" title="New browser process" aria-label="New browser process"><i data-lucide="refresh-cw"></i></button>
     </div>
+    <span class="cb-proxy-badge" id="cb-proxy-badge" hidden></span>
     <span class="cb-status" id="cb-status">Starting Chromium…</span>
   </div>
+
+  <form class="cb-proxy-panel" id="cb-proxy-panel" hidden autocomplete="off">
+    <div class="cb-proxy-head">
+      <b>Proxy mode</b>
+      <span>Every request from every tab, frame and subresource is tunnelled through the proxy below. Pages keep their real URLs and cookies; nothing is rewritten.</span>
+    </div>
+    <label>Proxy server<input id="cb-proxy-url" type="text" placeholder="http://host:8080 or socks5://host:1080" spellcheck="false" /></label>
+    <label>Username<input id="cb-proxy-user" type="text" placeholder="Optional" spellcheck="false" /></label>
+    <label>Password<input id="cb-proxy-pass" type="password" placeholder="Optional" autocomplete="new-password" /></label>
+    <label>Bypass list<input id="cb-proxy-bypass" type="text" placeholder="localhost, 127.0.0.1" spellcheck="false" /></label>
+    <div class="cb-proxy-actions">
+      <button type="submit" class="cb-button">Save &amp; restart</button>
+      <button type="button" class="cb-icon" data-cb="proxy-off" title="Disable the proxy">Disable</button>
+    </div>
+  </form>
+
+  <div class="cb-bookmarks" id="cb-bookmarks" hidden aria-label="Bookmarks"></div>
 
   <div class="cb-stage" id="cb-stage" tabindex="0" role="application" aria-label="Cascade Browser viewport">
     <canvas id="cb-canvas" width="1280" height="800"></canvas>
@@ -32,7 +58,7 @@
   </div>
 
   <div class="cb-foot">
-    <span>Click the page to type · <b>Ctrl+V</b> pastes · enable mouse lock for first-person games · Esc releases it</span>
+    <span>Click the page to type · <b>Ctrl+T</b> new tab · <b>Ctrl+W</b> close tab · <b>Ctrl+V</b> pastes · click the speaker for sound · mouse lock for first-person games</span>
     <span class="cb-foot-right">
       <% if (availability && availability.available) { %>
         Cookies and logins persist in this account's browser profile.

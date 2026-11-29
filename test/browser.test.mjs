@@ -1,6 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeBrowserUrl, issueBrowserToken, verifyBrowserToken, browserAvailability } from '../src/browser.js';
+import {
+  normalizeBrowserUrl,
+  normalizeProxySettings,
+  normalizeBookmark,
+  issueBrowserToken,
+  verifyBrowserToken,
+  browserAvailability,
+} from '../src/browser.js';
 
 test('browser URLs require http(s) and gain a scheme when omitted', () => {
   assert.equal(normalizeBrowserUrl('example.com'), 'https://example.com/');
@@ -29,6 +36,35 @@ test('browser tokens round trip and reject tampering', () => {
   assert.equal(verifyBrowserToken(`${body}.${signature}x`), null);
   assert.equal(verifyBrowserToken('not-a-token'), null);
   assert.equal(verifyBrowserToken('a.b'), null);
+});
+
+test('proxy settings normalize schemes, ports and credentials', () => {
+  assert.deepEqual(normalizeProxySettings({ server: 'proxy.example.com:8080' }), {
+    server: 'http://proxy.example.com:8080', username: '', password: '', bypass: '',
+  });
+  assert.equal(normalizeProxySettings({ server: 'socks5://127.0.0.1:1080' }).server, 'socks5://127.0.0.1:1080');
+  assert.equal(normalizeProxySettings({ server: 'https://proxy.example.com' }).server, 'https://proxy.example.com:443');
+
+  const auth = normalizeProxySettings({ server: 'http://proxy:3128', username: 'kid', password: 'secret', bypass: 'localhost, 127.0.0.1' });
+  assert.equal(auth.username, 'kid');
+  assert.equal(auth.password, 'secret');
+  assert.equal(auth.bypass, 'localhost, 127.0.0.1');
+  assert.equal(normalizeProxySettings({ server: 'http://user:pw@proxy:3128' }).username, 'user');
+});
+
+test('proxy settings reject unusable addresses', () => {
+  assert.equal(normalizeProxySettings({}), null);
+  assert.equal(normalizeProxySettings({ server: 'ftp://host:21' }), null);
+  assert.equal(normalizeProxySettings({ server: 'http://' }), null);
+  assert.equal(normalizeProxySettings({ server: 'not a url' }), null);
+});
+
+test('bookmarks normalize to stable ids', () => {
+  const mark = normalizeBookmark({ url: 'example.com/page', title: '  My   page ' });
+  assert.equal(mark.url, 'https://example.com/page');
+  assert.equal(mark.title, 'My page');
+  assert.match(mark.id, /^[a-f0-9]{12}$/);
+  assert.equal(normalizeBookmark({ url: 'javascript:alert(1)' }), null);
 });
 
 test('browser availability reports a concrete hint when Chromium is missing', () => {
