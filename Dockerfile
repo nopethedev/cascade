@@ -13,12 +13,16 @@ RUN apk del .build-deps
 # FFmpeg build includes libx264, libx265, VP9, AV1, AAC, Opus, E-AC-3, libass and
 # FFprobe. fontconfig + DejaVu give burned-in titles a predictable font fallback
 # alongside the bundled Noto Sans JP face in assets/fonts.
-RUN apk add --no-cache ffmpeg fontconfig ttf-dejavu && rm -rf /var/cache/apk/*
+# Cascade Browser drives a real Chromium through playwright-core. The Alpine
+# package avoids Playwright's own browser download and works with the same
+# protocol; fonts cover pages that rely on system faces.
+RUN apk add --no-cache ffmpeg fontconfig ttf-dejavu chromium && rm -rf /var/cache/apk/*
 
 COPY . .
 RUN mkdir -p data/uploads
 ENV PORT=3000 HOST=0.0.0.0 SERVER_MODE=main \
     FFMPEG_PATH=/usr/bin/ffmpeg \
-    FFPROBE_PATH=/usr/bin/ffprobe
+    FFPROBE_PATH=/usr/bin/ffprobe \
+    CASCADE_BROWSER_EXECUTABLE=/usr/bin/chromium-browser
 EXPOSE 3000
 CMD ["node", "src/index.js"]

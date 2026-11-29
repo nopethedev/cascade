@@ -28,6 +28,7 @@ import { createSitesRouter, customDomainSiteMiddleware } from './sites.js';
 import { createStudioRouter } from './studio.js';
 import { createMotionRouter } from './motion/router.js';
 import { createAiRouter } from './ai/router.js';
+import { createBrowserRouter, startBrowserServer } from './browser.js';
 import { normalizeAiSettings, resolveApiKey } from './ai/config.js';
 import { startRenderQueue } from './motion/render.js';
 import { normalizeMotionSettings } from './motion/config.js';
@@ -327,7 +328,12 @@ export function createMainApp() {
       // authenticate with a header, so they do not rely on ambient cookies.
       if (!req.apiKey && req.session?.user && !SAFE_METHODS.has(req.method)) {
         const source = req.get('origin') || req.get('referer');
-        if (source) {
+        /* Browsers label their own requests, and pages cannot forge this
+           header. It keeps CSRF protection working behind reverse proxies and
+           tunnels that rewrite Host without setting X-Forwarded-Host. */
+        const fetchSite = String(req.get('sec-fetch-site') || '').toLowerCase();
+        const sameOriginFetch = fetchSite === 'same-origin' || fetchSite === 'none';
+        if (source && !sameOriginFetch) {
           let same = false;
           try {
             const parsed = new URL(source);
@@ -1402,6 +1408,9 @@ export function createMainApp() {
   // Cascade AI: /ai workspace plus streaming /api/ai chat, tools, images and RAG.
   app.use(createAiRouter());
 
+  // Cascade Browser: /browser plus streamed /browser/ws and session API.
+  app.use(createBrowserRouter());
+
   // 404
   app.use((req, res) => res.status(404).render('error', { message: 'Page not found.', status: 404 }));
 
@@ -1440,6 +1449,7 @@ export function startMain() {
     console.log(`[cascade] sqlite database at ${path.resolve(config.dbPath)}`);
   });
   startCollabServer(server);
+  startBrowserServer(server);
   startRenderQueue().catch((err) => console.warn('[cascade] motion render queue:', err.message));
   return server;
 }

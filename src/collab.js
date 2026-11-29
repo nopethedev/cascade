@@ -232,7 +232,7 @@ export function startCollabServer(httpServer) {
       return;
     }
     if (url.pathname !== '/collab') {
-      socket.destroy();
+      /* Other upgrade paths (for example /browser/ws) have their own handler. */
       return;
     }
     wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req, url));

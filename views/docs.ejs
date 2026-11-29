@@ -18,6 +18,7 @@
   <a href="/docs/flow">Discord bots</a>
   <a href="#workspace">Workspace</a>
   <a href="#ai">Cascade AI</a>
+  <a href="#browser">Cascade Browser</a>
   <a href="#auth">Authentication</a>
   <a href="#api">API</a>
   <a href="#sharing">Sharing &amp; CDN</a>
@@ -115,6 +116,29 @@ SERVER_MODE=node NODE_ACCESS_KEY=secret docker compose up -d   <span class="cmt"
     <p><strong>Configuration.</strong> Admin → Cascade AI holds providers and models, the default assistant prompt, image/speech/search/embedding endpoints, MCP servers, per-user daily token limits and tool-iteration limits. Provider model discovery runs against the saved key; the JSON editor keeps an existing key when <span class="code">apiKey</span> is blank. The chat top bar exposes assistant, provider and model pickers plus <strong>Thinking</strong> (auto, extended, off) and <strong>Effort</strong> (auto, low, medium, high). Those choices are saved per conversation and as the user's default; they map to <span class="code">reasoning_effort</span> for compatible reasoning models and Ollama's <span class="code">think</span> option. The interface uses Lucide icons and a compiled Tailwind utility layer that is available across the app.</p>
     <p><strong>Endpoints.</strong> <span class="code">POST /api/ai/chat</span> streams SSE (events: <span class="code">meta</span>, <span class="code">user</span>, <span class="code">assistant_start</span>, <span class="code">delta</span>, <span class="code">tool_start</span>, <span class="code">tool_result</span>, <span class="code">confirmation_required</span>, <span class="code">usage</span>, <span class="code">done</span>, <span class="code">error</span>); <span class="code">POST /api/ai/tool-confirm</span> continues a paused turn. Conversation CRUD, branching, assistants, knowledge bases, images, speech, web search, usage and per-user MCP configuration (<span class="code">GET/PUT /api/ai/user-config</span>, <span class="code">POST /api/ai/user-config/test-mcp</span>) live under <span class="code">/api/ai/*</span> and require a signed-in session. Provider and personal MCP tokens are never accepted from the browser in plaintext responses; personal tokens are write-only and reported as <span class="code">hasToken</span>.</p>
     <p class="hint">There is no built-in hosted model: until an administrator configures a provider with a working key (or a reachable Ollama instance), <span class="code">/ai</span> opens normally and chat replies with a clear “no provider configured” error instead of pretending to answer.</p>
+  </div>
+</section>
+
+<section class="panel" id="browser">
+  <div class="panel-head"><div class="panel-title">Cascade Browser</div></div>
+  <div class="panel-body doc">
+    <p><span class="code">/browser</span> runs a real headless Chromium for the signed-in account and streams it into the workspace. It is a full browser, not a preview frame: pages can play video, run WebGL games, open dialogs and download files.</p>
+    <ul>
+      <li><strong>Streaming</strong> uses the DevTools screencast protocol over a WebSocket at <span class="code">/browser/ws</span>; frames are JPEG and adapt to the panel or fullscreen size.</li>
+      <li><strong>Input</strong> forwards mouse, wheel, keyboard and pasted text to the remote page. Downloads are saved under <span class="code">data/browser/downloads/user-&lt;id&gt;</span> and announced in the toolbar.</li>
+      <li><strong>First-person games</strong>: enable <em>Mouse lock</em> so pointer movement becomes relative motion for the page's pointer-lock controls; Esc releases it. Fullscreen covers videos and games.</li>
+      <li><strong>Cookies and logins persist</strong> per account in <span class="code">data/browser/user-&lt;id&gt;</span>. <em>Clear cookies</em> wipes cookies, local storage, IndexedDB, service workers and cache for the profile; <em>New browser process</em> restarts Chromium while keeping the profile.</li>
+      <li><strong>Lifecycle</strong>: one browser per account; it starts on the first connection and closes after 15 idle minutes. The app never accepts <span class="code">file://</span>, <span class="code">chrome://</span> or <span class="code">javascript:</span> addresses.</li>
+    </ul>
+    <p>The Docker image installs Alpine's <span class="code">chromium</span>. On a bare host install Chromium and point <span class="code">CASCADE_BROWSER_EXECUTABLE</span> at it (Playwright's own <span class="code">npx playwright install chromium</span> also works).</p>
+    <pre class="snippet"><span class="cmt"># bare host</span>
+apt install chromium                <span class="cmt"># or apk add chromium</span>
+CASCADE_BROWSER_EXECUTABLE=/usr/bin/chromium npm start
+
+<span class="cmt"># optional tuning</span>
+CASCADE_BROWSER_QUALITY=62           <span class="cmt"># JPEG quality, 20-90</span>
+CASCADE_BROWSER_HOME=https://example.com  <span class="cmt"># blank-tab start page</span></pre>
+    <p class="hint">The stream carries video frames only, so remote audio stays on the server. DRM playback (Widevine) is unavailable in Chromium builds without the proprietary module, and the browser shares the server's network access.</p>
   </div>
 </section>
 

@@ -1,0 +1,47 @@
+<%- include('partials/head', { title: 'Cascade Browser', appMode: true, app: 'browser', shellClass: 'shell browser-shell' }) %>
+<link rel="stylesheet" href="/public/browser/browser.css" />
+
+<div class="cb" id="cb">
+  <div class="cb-toolbar">
+    <a class="cb-icon cb-home" href="/" title="Back to files" aria-label="Back to files"><i data-lucide="chevron-left"></i></a>
+    <span class="cb-brand"><i data-lucide="globe"></i><b>BROWSER</b></span>
+    <div class="cb-group">
+      <button class="cb-icon" type="button" data-cb="back" title="Back (Alt+Left)" aria-label="Back" disabled><i data-lucide="arrow-left"></i></button>
+      <button class="cb-icon" type="button" data-cb="forward" title="Forward (Alt+Right)" aria-label="Forward" disabled><i data-lucide="arrow-right"></i></button>
+      <button class="cb-icon" type="button" data-cb="reload" title="Reload" aria-label="Reload"><i data-lucide="rotate-cw"></i></button>
+      <button class="cb-icon" type="button" data-cb="home" title="Blank tab" aria-label="Blank tab"><i data-lucide="square"></i></button>
+    </div>
+    <form class="cb-address" id="cb-address" autocomplete="off">
+      <i data-lucide="search"></i>
+      <input id="cb-url" type="text" inputmode="url" spellcheck="false" placeholder="Search or enter an address" aria-label="Address" />
+      <button type="submit" title="Go" aria-label="Go"><i data-lucide="arrow-right"></i></button>
+    </form>
+    <div class="cb-group">
+      <button class="cb-icon" type="button" id="cb-lock" title="Mouse lock for first-person games" aria-label="Mouse lock"><i data-lucide="mouse-pointer-click"></i><span>Mouse lock</span></button>
+      <button class="cb-icon" type="button" data-cb="fullscreen" title="Fullscreen" aria-label="Fullscreen"><i data-lucide="maximize"></i></button>
+      <button class="cb-icon" type="button" data-cb="clear" title="Clear cookies and site data" aria-label="Clear cookies"><i data-lucide="cookie"></i></button>
+      <button class="cb-icon" type="button" data-cb="restart" title="New browser process" aria-label="New browser process"><i data-lucide="refresh-cw"></i></button>
+    </div>
+    <span class="cb-status" id="cb-status">Starting Chromium…</span>
+  </div>
+
+  <div class="cb-stage" id="cb-stage" tabindex="0" role="application" aria-label="Cascade Browser viewport">
+    <canvas id="cb-canvas" width="1280" height="800"></canvas>
+    <div class="cb-overlay" id="cb-overlay"><div class="cb-overlay-box"><p>Starting Chromium…</p></div></div>
+    <div class="cb-cursor" id="cb-cursor" hidden></div>
+  </div>
+
+  <div class="cb-foot">
+    <span>Click the page to type · <b>Ctrl+V</b> pastes · enable mouse lock for first-person games · Esc releases it</span>
+    <span class="cb-foot-right">
+      <% if (availability && availability.available) { %>
+        Cookies and logins persist in this account's browser profile.
+      <% } else { %>
+        Chromium is not installed. <%= availability?.hint || '' %>
+      <% } %>
+    </span>
+  </div>
+</div>
+
+<script type="module" src="/public/browser/browser.js"></script>
+<%- include('partials/foot', { appMode: true }) %>

@@ -34,6 +34,7 @@
         <a href="/create" title="Create" aria-label="Create" class="<%= currentPath.startsWith('/create') ? 'is-active' : '' %>"><i data-lucide="plus"></i><span>Create</span></a>
         <a href="/search" title="Search" aria-label="Search" class="<%= currentPath === '/search' ? 'is-active' : '' %>"><i data-lucide="search"></i><span>Search</span></a>
         <a href="/ai" title="Cascade AI" aria-label="Cascade AI" class="<%= currentPath.startsWith('/ai') ? 'is-active' : '' %>"><i data-lucide="sparkles"></i><span>AI</span></a>
+        <a href="/browser" title="Cascade Browser" aria-label="Cascade Browser" class="<%= currentPath.startsWith('/browser') ? 'is-active' : '' %>"><i data-lucide="globe"></i><span>Browser</span></a>
         <% if (user.role === 'admin') { %>
           <a href="/admin" title="Admin" aria-label="Admin" class="<%= currentPath.startsWith('/admin') ? 'is-active' : '' %>"><i data-lucide="shield"></i><span>Admin</span></a>
         <% } %>
