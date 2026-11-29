@@ -582,7 +582,7 @@ export function createBlockEditor(options) {
     cancelGhost();
     if (!target || !block) return false;
     if (target.kind === 'trash') {
-      if (mode === 'move') { removeBlock(block.id); changed({ structural: true }); }
+      if (mode === 'move') { removeBlock(block.id); changed({ structural: true }); render(); }
       return true;
     }
     if (target.kind === 'socket') {
@@ -595,6 +595,7 @@ export function createBlockEditor(options) {
       attachSocket(target.owner, target.pin, block);
       selectedId = block.id;
       changed({ structural: false });
+      render();
       return true;
     }
     if (target.kind === 'list') {
@@ -605,6 +606,7 @@ export function createBlockEditor(options) {
       insertBlock(target.list, index, block);
       selectedId = block.id;
       changed({ structural: false });
+      render();
       return true;
     }
     if (target.kind === 'root') {
@@ -614,6 +616,7 @@ export function createBlockEditor(options) {
       stacks.push([block]);
       selectedId = block.id;
       changed({ structural: false });
+      render();
       return true;
     }
     return false;
