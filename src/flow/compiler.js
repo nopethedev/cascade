@@ -4,16 +4,24 @@
  * stored order, generated identifiers are derived from node IDs, and exported
  * JSON is serialized with sorted object keys where order is not meaningful.
  */
-import { NODE_BY_TYPE, EVENTS, PIN_TYPES } from '../../public/flow/nodes.mjs';
+import { NODE_BY_TYPE, EVENTS, PIN_TYPES, pinsFor } from '../../public/flow/nodes.mjs';
+import { canConnect } from '../../public/flow/types.mjs';
 import { normalizeFlow } from '../../public/flow/schema.mjs';
 import { scanFlowSecrets } from '../../public/flow/secrets.mjs';
-import { createFlowRuntime } from './runtime.js';
+import { createFlowRuntime, RUNTIME_OPERATIONS } from './runtime.js';
 import '../../public/game/lua.js';
 
 const PRIVILEGED_INTENTS = ['MessageContent', 'GuildMembers', 'Presence', 'GuildPresences'];
 const VALID_BACKENDS = ['json', 'sqlite', 'mongodb'];
-const ENTRY_TYPES = new Set(['main-entry', 'command-entry', ...Object.values(EVENTS).map((e) => e.node)]);
+const ENTRY_TYPES = new Set(['main-entry', 'command-entry', 'function-entry', ...Object.values(EVENTS).map((e) => e.node)]);
 const EXEC = 'exec';
+
+const COMPILER_SPECIALS = new Set(['entry', 'branch', 'switch', 'loop', 'try', 'tryEnd', 'data', 'comment', 'group', 'sequence', 'parallel', 'retry', 'break', 'continue', 'stop']);
+const COMPILER_OPERATIONS = new Set([
+  'logic.reroute', 'logic.branch', 'logic.switch', 'logic.loop', 'logic.while', 'logic.try', 'logic.tryEnd',
+  'logic.return', 'logic.sequence', 'logic.parallel', 'logic.retry', 'logic.break', 'logic.continue',
+  'logic.stop', 'logic.comment', 'logic.group',
+]);
 
 const q = (value) => JSON.stringify(String(value));
 const safe = (value) => String(value || 'script').replace(/[^A-Za-z0-9_]/g, '_').slice(0, 60);
@@ -70,41 +78,34 @@ function nodeDef(node) {
   return customDefs.get(node?.type) || NODE_BY_TYPE.get(node?.type) || null;
 }
 
-function pinsOf(node) {
+function pinsOf(node, script = null, project = null) {
   const def = nodeDef(node);
   if (!def) return { inputs: [], outputs: [] };
-  return { inputs: def.inputs || [], outputs: def.outputs || [] };
+  return pinsFor(node, { defOf: nodeDef, script, scripts: project?.scripts || [] });
 }
 
 function isDataPin(pin) { return pin && pin.kind !== EXEC; }
 function isExecPin(pin) { return pin && pin.kind === EXEC; }
 
 function compatible(from, to) {
-  if (!from || !to) return false;
-  const a = String(from).toLowerCase();
-  const b = String(to).toLowerCase();
-  if (a === b || a === 'any' || b === 'any') return true;
-  if (a === 'json' || b === 'json') return true;
-  if (a === 'number' && b === 'string') return true;
-  if (a === 'string' && b === 'number') return true;
-  return false;
+  return canConnect(from, to).ok;
 }
 
-function pinBy(node, id) {
-  const { inputs, outputs } = pinsOf(node);
+function pinBy(node, id, script = null, project = null) {
+  const { inputs, outputs } = pinsOf(node, script, project);
   return inputs.find((p) => p.id === id) || outputs.find((p) => p.id === id) || null;
 }
 
-function hasExecInput(node) {
-  return pinsOf(node).inputs.some(isExecPin);
+function hasExecInput(node, script = null, project = null) {
+  return pinsOf(node, script, project).inputs.some(isExecPin);
 }
 
 function isEntryNode(node) {
   return !!nodeDef(node)?.special && nodeDef(node).special === 'entry';
 }
 
-function isDataOnly(node) {
-  return !hasExecInput(node) && !isEntryNode(node) && !['comment', 'group'].includes(nodeDef(node)?.special);
+function isDataOnly(node, script = null, project = null) {
+  return !hasExecInput(node, script, project) && !isEntryNode(node) && !['comment', 'group'].includes(nodeDef(node)?.special);
 }
 
 function isWebhookNode(node) {
@@ -173,12 +174,25 @@ function runValidation(content, project, diagnostics) {
   const mainScripts = scripts.filter((s) => s.type === 'main');
   if (!scripts.filter((s) => s.enabled).length) diag(diagnostics, 'error', 'flow.no-enabled-scripts', 'Enable at least one script before compiling.');
   if (mainScripts.length > 1) diag(diagnostics, 'warning', 'flow.multiple-main', 'More than one Main script is present; every Main script runs when the client becomes ready.');
+  const functionNames = new Set();
 
   for (const script of scripts) {
     if (ids.has(script.id)) diag(diagnostics, 'error', 'flow.duplicate-script-id', `Duplicate script id "${script.id}".`, null, script.id);
     ids.add(script.id);
     if (scriptNames.has(script.name) && script.name) diag(diagnostics, 'warning', 'flow.duplicate-script-name', `Two scripts are named "${script.name}".`, null, script.id);
     scriptNames.add(script.name);
+    if (script.type === 'function') {
+      const fnName = String(script.name || '').trim();
+      if (!/^[A-Za-z_$][\w$]{0,60}$/.test(fnName)) diag(diagnostics, 'error', 'flow.invalid-function-name', `Function "${fnName}" needs a name starting with a letter, _ or $.`, null, script.id);
+      if (functionNames.has(fnName)) diag(diagnostics, 'error', 'flow.duplicate-function', `Function "${fnName}" is defined more than once.`, null, script.id);
+      functionNames.add(fnName);
+      const paramNames = new Set();
+      for (const param of asArray(script.params)) {
+        if (!param?.name) diag(diagnostics, 'error', 'flow.invalid-param', `Function "${fnName}" has a parameter without a name.`, null, script.id);
+        else if (paramNames.has(param.name)) diag(diagnostics, 'error', 'flow.duplicate-param', `Function "${fnName}" repeats parameter "${param.name}".`, null, script.id);
+        paramNames.add(param.name);
+      }
+    }
     if (script.type === 'command') {
       const name = String(script.command?.name || '').trim().toLowerCase();
       if (!/^[a-z0-9_-]{1,32}$/.test(name)) diag(diagnostics, 'error', 'flow.invalid-command-name', `Command "${script.name}" needs a lowercase name using a-z, 0-9, "-" or "_".`, null, script.id);
@@ -212,6 +226,9 @@ function runValidation(content, project, diagnostics) {
           diag(diagnostics, 'error', 'flow.required-field', `${def.title}: "${field.label}" is required.`, node.id, script.id);
         }
       }
+      if (!COMPILER_SPECIALS.has(def.special) && def.operation && !RUNTIME_OPERATIONS.has(def.operation) && !COMPILER_OPERATIONS.has(def.type)) {
+        diag(diagnostics, 'error', 'flow.missing-operation', `${def.title} uses “${def.operation}”, which the runtime does not implement. Update Cascade or replace this node.`, node.id, script.id);
+      }
       if (def.special === 'comment' && node.config?.text) { /* comments are intentionally inert */ }
     }
     const incoming = new Map();
@@ -222,8 +239,8 @@ function runValidation(content, project, diagnostics) {
         diag(diagnostics, 'error', 'flow.edge-missing-node', 'A connection references a deleted node.', to?.id || from?.id || null, script.id);
         continue;
       }
-      const fromPin = pinBy(from, edge.from.pin);
-      const toPin = pinBy(to, edge.to.pin);
+      const fromPin = pinBy(from, edge.from.pin, script, project);
+      const toPin = pinBy(to, edge.to.pin, script, project);
       if (!fromPin || !toPin) {
         diag(diagnostics, 'error', 'flow.edge-missing-pin', `Connection uses a pin that does not exist on ${nodeDef(to)?.title || to.type}.`, to.id, script.id);
         continue;
@@ -250,9 +267,26 @@ function runValidation(content, project, diagnostics) {
       const key = `${edge.from?.node}:${edge.from?.pin}`;
       outgoing.set(key, [...(outgoing.get(key) || []), edge]);
     }
+    for (const node of nodes) {
+      if (!nodeDef(node)) continue;
+      const pins = pinsOf(node, script, project);
+      for (const pin of pins.inputs.filter((item) => item.kind !== EXEC && item.required)) {
+        const connected = incoming.has(`${node.id}:${pin.id}`);
+        const hasValue = node.config?.[pin.id] !== undefined || defaultFor(node, pin.id) !== undefined;
+        if (!connected && !hasValue) {
+          diag(diagnostics, 'error', 'flow.required-input', `${nodeDef(node).title}: “${pin.label}” is required; connect it or enter a value.`, node.id, script.id);
+        }
+      }
+      if (nodeDef(node).type === 'function-call') {
+        const fn = scripts.find((s) => s.type === 'function' && s.name === node.config?.name);
+        if (!fn && !scripts.some((s) => s.graph?.nodes?.some((n) => n.type === 'function-define' && n.config?.name === node.config?.name))) {
+          diag(diagnostics, 'warning', 'flow.unknown-function', `Call Function “${node.config?.name || ''}” does not match a Function script.`, node.id, script.id, 'Create a Function script with the same name or check the spelling.');
+        }
+      }
+    }
     for (const [key, list] of outgoing) {
       if (list.length > 1) {
-        diag(diagnostics, 'warning', 'flow.multiple-outputs', 'An execution output has more than one outgoing connection; only the first is used. Insert a Branch or Reroute to fan out.', list[0].from?.node, script.id);
+        diag(diagnostics, 'warning', 'flow.multiple-outputs', 'An execution output has more than one connection; branches run one after another. Use Parallel for concurrent work or Sequence to make the order explicit.', list[0].from?.node, script.id);
       }
     }
 
@@ -267,13 +301,13 @@ function runValidation(content, project, diagnostics) {
         if (!id || reachable.has(id) || reachable.size > 5000) return;
         reachable.add(id);
         for (const edge of outgoing.get(`${id}:next`) || []) walk(edge.to.node);
-        for (const pin of pinsOf(nodes.find((n) => n.id === id)).outputs.filter(isExecPin)) {
+        for (const pin of pinsOf(nodes.find((n) => n.id === id), script, project).outputs.filter(isExecPin)) {
           for (const edge of outgoing.get(`${id}:${pin.id}`) || []) walk(edge.to.node);
         }
       };
       walk(entry.id);
       for (const node of nodes) {
-        if (hasExecInput(node) && !reachable.has(node.id) && node.id !== entry.id && !isWebhookNode(node)) {
+        if (hasExecInput(node, script, project) && !reachable.has(node.id) && node.id !== entry.id && !isWebhookNode(node)) {
           diag(diagnostics, 'warning', 'flow.unreachable', `${nodeDef(node)?.title || node.type} is not reachable from the entry point.`, node.id, script.id);
         }
       }
@@ -381,7 +415,7 @@ function runValidation(content, project, diagnostics) {
 
 function findEntry(script, diagnostics) {
   const nodes = script.graph?.nodes || [];
-  const expected = script.type === 'event' ? EVENTS[script.event]?.node : script.type === 'command' ? 'command-entry' : 'main-entry';
+  const expected = script.type === 'event' ? EVENTS[script.event]?.node : script.type === 'command' ? 'command-entry' : script.type === 'function' ? 'function-entry' : 'main-entry';
   const candidates = nodes.filter((n) => nodeDef(n)?.special === 'entry');
   const exact = candidates.find((n) => n.type === expected);
   if (exact) return exact;
@@ -397,9 +431,9 @@ function findDataCycles(script) {
   const nodes = script.graph?.nodes || [];
   const edges = script.graph?.edges || [];
   const data = new Map();
-  for (const node of nodes) if (isDataOnly(node)) data.set(node.id, []);
+  for (const node of nodes) if (isDataOnly(node, script)) data.set(node.id, []);
   for (const edge of edges) {
-    if (data.has(edge.from?.node) && data.has(edge.to?.node) && pinBy(nodes.find((n) => n.id === edge.from.node), edge.from.pin)?.kind !== EXEC) {
+    if (data.has(edge.from?.node) && data.has(edge.to?.node) && pinBy(nodes.find((n) => n.id === edge.from.node), edge.from.pin, script)?.kind !== EXEC) {
       data.get(edge.from.node).push(edge.to.node);
     }
   }
@@ -445,15 +479,15 @@ function loopMeta(script) {
         continue;
       }
       if (!back.has(id)) back.set(id, loopId);
-      for (const pin of pinsOf(node).outputs.filter(isExecPin)) for (const target of out(id, pin.id)) queue.push(target);
+      for (const pin of pinsOf(node, script).outputs.filter(isExecPin)) for (const target of out(id, pin.id)) queue.push(target);
     }
   }
   return { loopNodes, back };
 }
 
-function compileScript(script, project, diagnostics, codeMap) {
+function compileScript(script, project, diagnostics, codeMap, index = 0) {
   const builder = new Builder();
-  const sid = safe(script.id);
+  const sid = `${safe(script.id)}_${index}`;
   const nodes = script.graph.nodes || [];
   const edges = script.graph.edges || [];
   const byId = new Map(nodes.map((n) => [n.id, n]));
@@ -464,23 +498,71 @@ function compileScript(script, project, diagnostics, codeMap) {
     const key = `${edge.from.node}:${edge.from.pin}`;
     outgoing.set(key, [...(outgoing.get(key) || []), edge]);
   }
-  const dataNodes = nodes.filter(isDataOnly);
+  const dataNodes = nodes.filter((n) => isDataOnly(n, script, project));
   const { back } = loopMeta(script);
   const entry = findEntry(script, diagnostics);
-  const target = (node, pin) => {
-    const edge = edges.find((e) => e.from?.node === node.id && e.from?.pin === pin);
-    return edge ? edge.to.node : null;
+  const targets = (node, pin) => edges.filter((e) => e.from?.node === node.id && e.from?.pin === pin).map((e) => e.to.node);
+  const target = (node, pin) => targets(node, pin)[0] || null;
+  const loopPhase = (id) => {
+    const type = nodeDef(byId.get(id))?.type;
+    return type === 'while-loop' ? 'check' : type === 'for-loop' ? 'for' : 'iter';
   };
-  const fallback = (node) => (back.has(node.id) ? `${node.id}#${nodeDef(byId.get(back.get(node.id)))?.type === 'while-loop' ? 'check' : 'iter'}` : null);
-  const nextTarget = (node) => target(node, 'next') || fallback(node);
+  const fallback = (node) => (back.has(node.id) ? `${node.id}#${loopPhase(back.get(node.id))}` : null);
   const pcExpr = (id) => (id ? literal(id) : 'null');
+  const goExpr = (node, pin = 'next') => {
+    const list = targets(node, pin).map((id) => literal(id));
+    const fb = fallback(node) ? literal(fallback(node)) : 'null';
+    return `__go([${list.join(', ')}], ${fb})`;
+  };
+
+  /* Nearest enclosing loop for break/continue: walk incoming execution edges
+   * backwards until a loop node is reached. Handles nested loops correctly. */
+  function nearestLoop(node) {
+    const seen = new Set([node.id]);
+    const queue = [node.id];
+    while (queue.length) {
+      const id = queue.shift();
+      for (const edge of edges) {
+        if (edge.to?.node !== id || edge.kind !== 'exec') continue;
+        const source = byId.get(edge.from?.node);
+        if (!source || seen.has(source.id)) continue;
+        seen.add(source.id);
+        if (nodeDef(source)?.special === 'loop') return source;
+        queue.push(source.id);
+      }
+    }
+    return null;
+  }
+
+  /* Map each End Try node to the Try node whose body/catch/finally reaches it. */
+  const tryOwners = new Map();
+  for (const node of nodes) {
+    if (nodeDef(node)?.special !== 'try') continue;
+    const queue = [...['body', 'catch', 'finally'].flatMap((pin) => targets(node, pin))];
+    const seen = new Set([node.id]);
+    while (queue.length) {
+      const id = queue.shift();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const current = byId.get(id);
+      if (!current) continue;
+      if (nodeDef(current)?.special === 'tryEnd') { if (!tryOwners.has(id)) tryOwners.set(id, node.id); continue; }
+      if (nodeDef(current)?.special === 'loop') {
+        for (const done of targets(current, 'done')) queue.push(done);
+        continue;
+      }
+      for (const pin of pinsOf(current, script, project).outputs.filter(isExecPin)) {
+        for (const next of targets(current, pin.id)) queue.push(next);
+      }
+    }
+  }
 
   function edgeFor(node, pinId) {
     return incoming.get(`${node.id}:${pinId}`) || null;
   }
 
   function isDataSource(node) {
-    return node && isDataOnly(node);
+    return node && isDataOnly(node, script, project);
   }
 
   function sourceExpr(edge) {
@@ -509,7 +591,7 @@ function compileScript(script, project, diagnostics, codeMap) {
       }
       if (value !== undefined) parts.push(`${q(field.key)}: ${literal(value)}`);
     }
-    for (const pin of pinsOf(node).inputs.filter(isDataPin)) {
+    for (const pin of pinsOf(node, script, project).inputs.filter(isDataPin)) {
       const edge = edgeFor(node, pin.id);
       if (edge) parts.push(`${q(pin.id)}: ${sourceExpr(edge)}`);
       else if (node.config?.[pin.id] !== undefined) parts.push(`${q(pin.id)}: ${literal(node.config[pin.id])}`);
@@ -522,6 +604,13 @@ function compileScript(script, project, diagnostics, codeMap) {
   builder.push('  const __v = Object.create(null);');
   builder.push('  const __loops = Object.create(null);');
   builder.push('  const __dataCache = Object.create(null);');
+  builder.push('  const __cont = [];');
+  builder.push('  const __go = (__targets, __fallback) => {');
+  builder.push('    const __list = __targets.filter(Boolean);');
+  builder.push('    if (!__list.length) return __fallback;');
+  builder.push('    for (let __i = __list.length - 1; __i >= 1; __i -= 1) __cont.push(__list[__i]);');
+  builder.push('    return __list[0];');
+  builder.push('  };');
   builder.push('  async function __data(__id) {');
   builder.push('    if (__id in __dataCache) return __dataCache[__id];');
   builder.push('    switch (__id) {');
@@ -529,7 +618,12 @@ function compileScript(script, project, diagnostics, codeMap) {
     const def = nodeDef(node);
     if (!def) continue;
     builder.push(`      case ${q(node.id)}:`);
-    builder.push(`        __dataCache[__id] = await __flow.op(__ctx, ${q(def.operation)}, ${argsExpr(node)});`);
+    if (def.operation === 'script.callFunction') {
+      // The runtime resolves Function scripts plus legacy JS functions.
+      builder.push(`        __dataCache[__id] = await __flow.callFunction(__ctx, ${q(node.config?.name || '')}, ${argsExpr(node)});`);
+    } else {
+      builder.push(`        __dataCache[__id] = await __flow.op(__ctx, ${q(def.operation)}, ${argsExpr(node)});`);
+    }
     builder.push('        return __dataCache[__id];');
   }
   builder.push('      default: throw new Error(`Unknown data node ${__id}`);');
@@ -541,24 +635,23 @@ function compileScript(script, project, diagnostics, codeMap) {
   builder.push('    if (++__guard > 100000) throw new Error("Flow graph exceeded 100000 execution steps");');
   builder.push('    switch (__pc) {');
 
-  const emitted = new Set();
-  const emitCase = (id, fn) => {
-    if (emitted.has(id)) return;
-    emitted.add(id);
-    fn();
-  };
-
   for (const node of nodes) {
     const def = nodeDef(node);
     if (!def || def.special === 'comment' || def.special === 'group') continue;
-    if (isDataOnly(node)) continue;
+    if (isDataOnly(node, script, project)) continue;
     builder.mark(node.id, script.id);
     builder.push(`      case ${q(node.id)}: {`);
     if (def.special === 'entry') {
-      const dataPins = pinsOf(node).outputs.filter(isDataPin);
-      const values = dataPins.map((pin) => `${q(pin.id)}: __ctx[${q(pin.id)}]`).join(', ');
+      const dataPins = pinsOf(node, script, project).outputs.filter(isDataPin);
+      const values = dataPins.map((pin) => {
+        if (pin.id.startsWith('param:')) {
+          const name = pin.id.slice(6);
+          return `${q(pin.id)}: __ctx.params?.[${q(name)}] ?? __ctx[${q(pin.id)}]`;
+        }
+        return `${q(pin.id)}: __ctx[${q(pin.id)}]`;
+      }).join(', ');
       builder.push(`        __v[${q(node.id)}] = { ${values} };`);
-      builder.push(`        __pc = ${pcExpr(nextTarget(node))};`);
+      builder.push(`        __pc = ${goExpr(node)};`);
       builder.push('        break;');
     } else if (def.special === 'branch') {
       builder.push(`        { const __condition = await (${pinExpr(node, 'condition')}); __pc = __condition ? ${pcExpr(target(node, 'true'))} : ${pcExpr(target(node, 'false'))}; }`);
@@ -578,6 +671,47 @@ function compileScript(script, project, diagnostics, codeMap) {
       }
       builder.push(`          else __pc = ${pcExpr(target(node, 'default'))}; }`);
       builder.push('        break;');
+    } else if (def.special === 'sequence') {
+      const ordered = ['one', 'two', 'three'].flatMap((pin) => targets(node, pin));
+      ordered.push(...targets(node, 'next'));
+      builder.push(`        __pc = __go([${ordered.map((id) => literal(id)).join(', ')}], ${fallback(node) ? literal(fallback(node)) : 'null'});`);
+      builder.push('        break;');
+    } else if (def.special === 'parallel') {
+      const branches = targets(node, 'branch');
+      builder.push(`        await Promise.all([${branches.map((id) => `flow_${sid}(__ctx, ${q(id)})`).join(', ')}]);`);
+      builder.push(`        __pc = ${goExpr(node)};`);
+      builder.push('        break;');
+    } else if (def.special === 'break' || def.special === 'continue') {
+      const loop = nearestLoop(node);
+      if (!loop) {
+        diag(diagnostics, 'error', 'flow.orphan-' + def.special, `${def.title} must be inside a loop.`, node.id, script.id);
+        builder.push('        __pc = null;');
+      } else if (def.special === 'break') {
+        builder.push(`        __pc = ${pcExpr(target(loop, 'done'))};`);
+      } else {
+        builder.push(`        __pc = ${literal(`${loop.id}#${loopPhase(loop.id)}`)};`);
+      }
+      builder.push('        break;');
+    } else if (def.special === 'stop') {
+      builder.push('        return undefined;');
+    } else if (def.special === 'retry') {
+      const body = targets(node, 'body');
+      const attempts = numOr(node.config?.attempts, 3);
+      const delay = numOr(node.config?.delayMs, 500);
+      builder.push(`        { let __err = null; let __tries = 0; let __ok = false;`);
+      builder.push(`          const __limit = Math.max(1, Number(${literal(attempts)}) || 1);`);
+      builder.push(`          for (let __i = 0; __i < __limit; __i += 1) { __tries += 1;`);
+      builder.push('            try {');
+      for (const id of body) builder.push(`              await flow_${sid}(__ctx, ${q(id)});`);
+      builder.push('              __ok = true; break;');
+      builder.push('            } catch (__caught) {');
+      builder.push('              __err = __caught;');
+      builder.push(`              if (__i < __limit - 1) await __flow.op(__ctx, "logic.delay", { ms: ${literal(delay)} });`);
+      builder.push('            }');
+      builder.push('          }');
+      builder.push(`          __v[${q(node.id)}] = { error: __err, tries: __tries };`);
+      builder.push(`          __pc = __ok ? ${pcExpr(target(node, 'done'))} : ${pcExpr(target(node, 'failed'))}; }`);
+      builder.push('        break;');
     } else if (def.type === 'loop-each') {
       builder.push(`        { const __items = await (${pinExpr(node, 'items')});`);
       builder.push('          const __list = Array.isArray(__items) ? __items : (__items == null ? [] : [__items]);');
@@ -588,32 +722,56 @@ function compileScript(script, project, diagnostics, codeMap) {
       builder.push(`        __loops[${q(node.id)}] = { i: 0, max: Math.max(1, Number(${literal(node.config?.maxIterations ?? 10000)}) || 10000) };`);
       builder.push(`        __pc = ${literal(`${node.id}#check`)};`);
       builder.push('        break;');
+    } else if (def.type === 'for-loop') {
+      builder.push(`        __loops[${q(node.id)}] = { i: ${literal(node.config?.start ?? 0)}, end: ${literal(node.config?.end ?? 10)}, step: ${literal(node.config?.step ?? 1)}, n: 0, max: Math.max(1, Number(${literal(node.config?.maxIterations ?? 10000)}) || 10000) };`);
+      builder.push(`        __pc = ${literal(`${node.id}#for`)};`);
+      builder.push('        break;');
     } else if (def.special === 'try') {
-      builder.push(`        __ctx.__flowCatch = ${pcExpr(target(node, 'catch'))};`);
-      builder.push(`        __pc = ${pcExpr(target(node, 'body'))};`);
+      builder.push('        { const __slot = __ctx.__try || (__ctx.__try = Object.create(null));');
+      builder.push(`          __slot[${q(node.id)}] = { catch: ${pcExpr(target(node, 'catch'))}, finally: ${pcExpr(target(node, 'finally'))}, after: null, phase: 'body', error: null, caught: false };`);
+      builder.push(`          __pc = ${pcExpr(target(node, 'body'))}; }`);
       builder.push('        break;');
     } else if (def.special === 'tryEnd') {
-      builder.push('        __ctx.__flowCatch = null;');
-      builder.push(`        __pc = ${pcExpr(nextTarget(node))};`);
+      const owner = tryOwners.get(node.id);
+      builder.push(`        { const __after = ${goExpr(node)};`);
+      if (owner) {
+        builder.push(`          const __slot = __ctx.__try || (__ctx.__try = Object.create(null));`);
+        builder.push(`          const __st = __slot[${q(owner)}];`);
+        builder.push(`          if (__st && __st.phase === 'finally') {`);
+        builder.push('            const __pending = __st.error && !__st.caught ? __st.error : null;');
+        builder.push(`            delete __slot[${q(owner)}];`);
+        builder.push('            if (__pending) throw __pending;');
+        builder.push('            __pc = __after;');
+        builder.push('          } else if (__st && __st.finally) {');
+        builder.push(`            __st.phase = 'finally'; __st.after = __after; __pc = __st.finally;`);
+        builder.push('          } else {');
+        builder.push(`            if (__st) delete __slot[${q(owner)}];`);
+        builder.push('            __pc = __after;');
+        builder.push('          } }');
+      } else {
+        builder.push('          __pc = __after; }');
+      }
       builder.push('        break;');
     } else if (def.type === 'return') {
       builder.push(`        return await (${pinExpr(node, 'value')});`);
+    } else if (def.type === 'throw') {
+      builder.push(`        throw new Error(String(await (${pinExpr(node, 'message')} ?? ${literal(node.config?.message || 'Flow error')}) || ${literal(node.config?.message || 'Flow error')}));`);
     } else if (def.type === 'breakpoint') {
       builder.push(`        await __flow.op(__ctx, "logic.breakpoint", ${argsExpr(node)});`);
-      builder.push(`        __pc = ${pcExpr(nextTarget(node))};`);
+      builder.push(`        __pc = ${goExpr(node)};`);
       builder.push('        break;');
     } else if (def.special === 'data') {
       // A data node that also has an execution pin is an action; assign its
       // outputs so downstream data edges can use the cached value.
       builder.push(`        __v[${q(node.id)}] = (await __flow.op(__ctx, ${q(def.operation)}, ${argsExpr(node)})) || {};`);
-      builder.push(`        __pc = ${pcExpr(nextTarget(node))};`);
+      builder.push(`        __pc = ${goExpr(node)};`);
       builder.push('        break;');
     } else if (def.operation === 'logic.reroute') {
-      builder.push(`        __pc = ${pcExpr(nextTarget(node))};`);
+      builder.push(`        __pc = ${goExpr(node)};`);
       builder.push('        break;');
     } else {
       builder.push(`        __v[${q(node.id)}] = (await __flow.op(__ctx, ${q(def.operation)}, ${argsExpr(node)})) || {};`);
-      builder.push(`        __pc = ${pcExpr(nextTarget(node))};`);
+      builder.push(`        __pc = ${goExpr(node)};`);
       builder.push('        break;');
     }
     builder.push('      }');
@@ -631,6 +789,20 @@ function compileScript(script, project, diagnostics, codeMap) {
       builder.push('        }');
       builder.push('        const __index = __frame.i++;');
       builder.push(`        __v[${q(node.id)}] = { item: __frame.list[__index], index: __index };`);
+      builder.push(`        __pc = ${pcExpr(target(node, 'body'))};`);
+      builder.push('        break;');
+      builder.push('      }');
+    } else if (def.type === 'for-loop') {
+      builder.push(`      case ${q(`${node.id}#for`)}: {`);
+      builder.push(`        const __frame = __loops[${q(node.id)}];`);
+      builder.push('        const __step = Number(__frame?.step) || 1;');
+      builder.push('        if (!__frame || __frame.n >= __frame.max || (__step > 0 ? __frame.i >= __frame.end : __frame.i <= __frame.end)) {');
+      builder.push(`          __pc = ${pcExpr(target(node, 'done'))};`);
+      builder.push('          break;');
+      builder.push('        }');
+      builder.push('        const __index = __frame.i;');
+      builder.push('        __frame.i += __step; __frame.n += 1;');
+      builder.push(`        __v[${q(node.id)}] = { index: __index, value: __index };`);
       builder.push(`        __pc = ${pcExpr(target(node, 'body'))};`);
       builder.push('        break;');
       builder.push('      }');
@@ -652,24 +824,36 @@ function compileScript(script, project, diagnostics, codeMap) {
 
   builder.push('      default: __pc = null;');
   builder.push('    }');
+  builder.push('    if (!__pc && __cont.length) __pc = __cont.pop();');
   builder.push('  }');
   builder.push('}');
   builder.push(`async function run_${sid}(__ctx) {`);
   builder.push('  try {');
   builder.push(`    return await flow_${sid}(__ctx);`);
   builder.push('  } catch (__err) {');
-  builder.push('    const __catch = __ctx.__flowCatch;');
-  builder.push('    if (__catch) {');
-  builder.push('      __ctx.__flowCatch = null;');
-  builder.push('      __ctx.error = __err;');
-  builder.push(`      return await flow_${sid}(__ctx, __catch);`);
+  builder.push('    const __slots = __ctx.__try || {};');
+  builder.push('    const __ids = Object.keys(__slots);');
+  builder.push('    for (let __i = __ids.length - 1; __i >= 0; __i -= 1) {');
+  builder.push('      const __st = __slots[__ids[__i]];');
+  builder.push("      if (__st.phase === 'finally') { __st.error = __err; throw __err; }");
+  builder.push("      if (__st.catch && __st.phase !== 'catch') { __st.phase = 'catch'; __st.caught = true; __st.error = __err; __ctx.error = __err; return await flow_" + sid + '(__ctx, __st.catch); }');
+  builder.push("      if (__st.phase === 'catch') __st.caught = false;");
+  builder.push("      if (__st.finally) { __st.phase = 'finally'; __st.error = __err; return await flow_" + sid + '(__ctx, __st.finally); }');
+  builder.push('      delete __slots[__ids[__i]];');
   builder.push('    }');
   builder.push('    throw __err;');
   builder.push('  }');
   builder.push('}');
 
-  codeMap.push(...builder.marks.map((m) => ({ ...m, code: builder.toString().split('\n').slice(m.line - 1, m.line + 3).join('\n') })));
-  return { script, sid, code: builder.toString(), entry, lineCount: builder.lineCount };
+  const code = builder.toString();
+  const lines = code.split('\n');
+  codeMap.push(...builder.marks.map((m) => ({ ...m, code: lines.slice(m.line - 1, m.line + 3).join('\n') })));
+  return { script, sid, code, entry, lineCount: builder.lineCount };
+}
+
+function numOr(value, fallback) {
+  const number = Number(value);
+  return Number.isFinite(number) ? number : fallback;
 }
 
 function intentsArray(project) {
@@ -705,6 +889,10 @@ function eventContextExpression(scriptEvent) {
   switch (scriptEvent) {
     case 'messageCreate': return '{ message: __a[0], author: __a[0]?.author, channel: __a[0]?.channel, guild: __a[0]?.guild, content: __a[0]?.content }';
     case 'interactionCreate': return '{ interaction: __a[0], user: __a[0]?.user, channel: __a[0]?.channel, guild: __a[0]?.guild, member: __a[0]?.member, commandName: __a[0]?.commandName }';
+    case 'slashCommand': return '{ interaction: __a[0], user: __a[0]?.user, channel: __a[0]?.channel, guild: __a[0]?.guild, member: __a[0]?.member, commandName: __a[0]?.commandName, options: __a[0]?.options }';
+    case 'buttonInteraction':
+    case 'selectInteraction':
+    case 'modalSubmit': return `{ interaction: __a[0], customId: __a[0]?.customId, values: __a[0]?.values, fields: ${scriptEvent === 'modalSubmit' ? "Object.fromEntries((__a[0]?.fields?.fields?.values?.() || []).map((__f) => [__f.customId, __f.value]))" : 'undefined'}, user: __a[0]?.user, member: __a[0]?.member, guild: __a[0]?.guild, channel: __a[0]?.channel, message: __a[0]?.message }`;
     case 'guildMemberAdd':
     case 'guildMemberRemove': return '{ member: __a[0], user: __a[0]?.user, guild: __a[0]?.guild }';
     case 'guildMemberUpdate': return '{ oldMember: __a[0], newMember: __a[1], member: __a[1], user: __a[1]?.user, guild: __a[1]?.guild }';
@@ -716,15 +904,33 @@ function eventContextExpression(scriptEvent) {
     case 'messageUpdate': return '{ oldMessage: __a[0], newMessage: __a[1], message: __a[1], channel: __a[1]?.channel, guild: __a[1]?.guild }';
     case 'messageDelete': return '{ message: __a[0], channel: __a[0]?.channel, guild: __a[0]?.guild }';
     case 'guildCreate': return '{ guild: __a[0] }';
+    case 'guildDelete': return '{ guild: __a[0], id: __a[0]?.id }';
     case 'channelCreate': return '{ channel: __a[0], guild: __a[0]?.guild }';
     case 'channelDelete': return '{ channel: __a[0], guild: __a[0]?.guild }';
+    case 'channelUpdate': return '{ oldChannel: __a[0], channel: __a[1], guild: __a[1]?.guild }';
     case 'threadCreate': return '{ thread: __a[0], channel: __a[0] }';
     case 'threadDelete': return '{ thread: __a[0], channel: __a[0]?.parent, guild: __a[0]?.guild }';
     case 'roleCreate': return '{ role: __a[0], guild: __a[0]?.guild }';
+    case 'roleUpdate': return '{ oldRole: __a[0], role: __a[1], guild: __a[1]?.guild }';
     case 'roleDelete': return '{ role: __a[0], guild: __a[0]?.guild }';
     case 'inviteCreate': return '{ invite: __a[0], channel: __a[0]?.channel, guild: __a[0]?.guild }';
+    case 'scheduledEventCreate':
+    case 'scheduledEventUpdate':
+    case 'scheduledEventDelete': return "{ event: __a[0], guild: __a[0]?.guild, action: '" + scriptEvent.replace('scheduledEvent', '').toLowerCase() + "' }";
     case 'error': return '{ error: __a[0] }';
     default: return '{ payload: __a.length === 1 ? __a[0] : __a, guild: __a[0]?.guild, channel: __a[0]?.channel }';
+  }
+}
+
+/** Interaction events share the gateway event, so each script filters for the
+ *  interaction kind it was authored for. */
+function eventFilterExpression(scriptEvent) {
+  switch (scriptEvent) {
+    case 'slashCommand': return '__a[0]?.isChatInputCommand?.()';
+    case 'buttonInteraction': return '__a[0]?.isButton?.()';
+    case 'selectInteraction': return '(__a[0]?.isAnySelectMenu?.() || __a[0]?.isStringSelectMenu?.() || __a[0]?.isUserSelectMenu?.() || __a[0]?.isRoleSelectMenu?.() || __a[0]?.isChannelSelectMenu?.() || __a[0]?.isMentionableSelectMenu?.())';
+    case 'modalSubmit': return '__a[0]?.isModalSubmit?.()';
+    default: return null;
   }
 }
 
@@ -736,7 +942,7 @@ function commandContextExpression(script) {
 
 function buildScripts(project, diagnostics) {
   const codeMap = [];
-  return asArray(project.scripts).filter((s) => s.enabled).map((script) => compileScript(script, project, diagnostics, codeMap));
+  return asArray(project.scripts).filter((s) => s.enabled).map((script, index) => compileScript(script, project, diagnostics, codeMap, index));
 }
 
 function webhookServerSource(routeExpression) {
@@ -856,6 +1062,15 @@ const __flow = (${createFlowRuntime.toString()})({
   lines.push('');
   lines.push('function __flowCtx(__scriptId, __extra) { return { scriptId: __scriptId, client, ...__extra }; }');
   lines.push('');
+  for (const item of compiled.filter((s) => s.script.type === 'function')) {
+    const params = asArray(item.script.params);
+    const keys = params.map((param) => `['param:${param.name}', __params[${q(param.name)}]]`).join(', ');
+    lines.push(`__flow.functions[${q(item.script.name)}] = async (__params = {}, __parent = {}) => {`);
+    lines.push(`  const __ctx = { ...__parent, scriptId: ${q(item.script.id)}, client, params: __params, __flowVars: undefined, __try: undefined, ...Object.fromEntries([${keys}]) };`);
+    lines.push(`  return await run_${item.sid}(__ctx);`);
+    lines.push('};');
+  }
+  lines.push('');
 
   const commandScripts = compiled.filter((s) => s.script.type === 'command');
   const eventScripts = compiled.filter((s) => s.script.type === 'event');
@@ -908,8 +1123,10 @@ const __flow = (${createFlowRuntime.toString()})({
     const mapping = EVENTS[item.script.event];
     const eventName = mapping?.discord || (['raw', 'custom'].includes(item.script.event) ? 'raw' : item.script.event);
     const context = eventContextExpression(item.script.event);
+    const filter = eventFilterExpression(item.script.event);
     lines.push(`client.on(${mapping ? `Events.${eventName}` : q(eventName)}, async (...__a) => {`);
-    lines.push(`  const __ctx = __flowCtx(${q(item.script.id)}, ${context});`);
+    if (filter) lines.push(`  if (!(${filter})) return;`);
+    lines.push(`  const __ctx = __flowCtx(${q(item.script.id)}, { ...(${context}), eventId: ${q(item.script.event + ':')} + (__a[0]?.id || '') });`);
     lines.push(`  try { await run_${item.sid}(__ctx); } catch (__error) { console.error("[flow:${safe(item.script.name)}]", __error); }`);
     lines.push('});');
   }
@@ -1095,6 +1312,7 @@ function renderModular(project, compiled) {
   const commandImports = [];
   const eventImports = [];
   const moduleImports = [];
+  const functionImports = [];
   for (const item of compiled) {
     const s = item.script;
     const fileSlug = slug(s.name || s.id);
@@ -1108,6 +1326,11 @@ function renderModular(project, compiled) {
       const eventName = mapping?.discord || s.event;
       files[file] = `import { flow as __flow, client } from '../runtime-context.js';\n\n${item.code}\n\nexport const event = ${q(eventName)};\nexport function buildContext(...__a) { return ${eventContextExpression(s.event)}; }\nexport async function execute(__ctx) { return run_${item.sid}({ scriptId: ${q(s.id)}, ...__ctx }); }\nexport async function runFrom(__ctx, __start) { return flow_${item.sid}(__ctx, __start); }\n`;
       eventImports.push({ file, item });
+    } else if (s.type === 'function') {
+      const file = `functions/${fileSlug}.js`;
+      const params = asArray(s.params);
+      files[file] = `import { flow as __flow, client } from '../runtime-context.js';\n\n${item.code}\n\nexport const name = ${q(s.name)};\nexport const params = ${JSON.stringify(params)};\nexport async function run(__params = {}, __parent = {}) {\n  const __ctx = { ...__parent, scriptId: ${q(s.id)}, client, params: __params, __flowVars: undefined, __try: undefined, ...Object.fromEntries([${params.map((p) => `['param:${p.name}', __params[${q(p.name)}]]`).join(', ')}]) };\n  return run_${item.sid}(__ctx);\n}\nexport async function runFrom(__ctx, __start) { return flow_${item.sid}(__ctx, __start); }\n`;
+      functionImports.push({ file, item });
     } else if (s.type === 'module') {
       const file = `modules/${fileSlug}.js`;
       files[file] = `import { flow as __flow, client } from '../runtime-context.js';\n\n${item.code}\n\nexport async function run(__ctx = {}) { return run_${item.sid}({ scriptId: ${q(s.id)}, ...__ctx }); }\nexport async function runFrom(__ctx, __start) { return flow_${item.sid}(__ctx, __start); }\n`;
@@ -1122,6 +1345,7 @@ function renderModular(project, compiled) {
   files['package.json'] = modularPackageJson(project);
   files['events/index.js'] = `${eventImports.map(({ file }) => `import * as __m_${safe(file)} from './${file.split('/').pop()}';`).join('\n')}\n\nexport const events = [${eventImports.map(({ file }) => `__m_${safe(file)}`).join(', ')}];\n`;
   files['modules/index.js'] = `${moduleImports.map(({ file }) => `import * as __m_${safe(file)} from './${file.split('/').pop()}';`).join('\n')}\n\nexport const modules = [${moduleImports.map(({ file }) => `__m_${safe(file)}`).join(', ')}];\n`;
+  files['functions/index.js'] = `${functionImports.map(({ file }) => `import * as __m_${safe(file)} from './${file.split('/').pop()}';`).join('\n')}\n\nexport const functions = [${functionImports.map(({ file }) => `__m_${safe(file)}`).join(', ')}];\n`;
   const scriptFile = (script) => script.type === 'command'
     ? `commands/${slug(script.name || script.id)}.js`
     : script.type === 'event' ? `events/${slug(script.name || script.id)}.js` : `modules/${slug(script.name || script.id)}.js`;
@@ -1137,7 +1361,7 @@ function renderModular(project, compiled) {
     files['webhooks.js'] = `import 'dotenv/config';\nimport { client } from './runtime-context.js';\n${imports}\n\n${webhookServerSource(routeExpression)}`;
   }
   const slash = compiled.filter((s) => s.script.type === 'command' && ['slash', 'user', 'message'].includes(s.script.command?.kind || 'slash'));
-  files['main.js'] = `${webhookRoutes.length ? `import { __flowWebhookReady } from './webhooks.js';\nvoid __flowWebhookReady;\n` : ''}import 'dotenv/config';\nimport { Events, REST, Routes } from 'discord.js';\nimport { client } from './client.js';\nimport { project } from './config.js';\nimport { commands } from './commands/index.js';\nimport { events } from './events/index.js';\nimport { modules } from './modules/index.js';\n\nconst commandMap = Object.create(null);\nfor (const command of commands) commandMap[command.name] = command;\nclient.on(Events.InteractionCreate, async (interaction) => {\n  let name = null;\n  if (interaction.isChatInputCommand?.() || interaction.isUserContextMenuCommand?.() || interaction.isMessageContextMenuCommand?.()) name = interaction.commandName;\n  if (name && commandMap[name]) {\n    try { await commandMap[name].execute(interaction); } catch (error) { console.error('[flow]', name, error); }\n  }\n});\nclient.on(Events.MessageCreate, async (message) => {\n  if (!message || message.author?.bot || !message.content) return;\n  const prefix = process.env[project.prefixEnv || 'PREFIX'] || project.prefix || '!';\n  if (!message.content.startsWith(prefix)) return;\n  const parts = message.content.slice(prefix.length).trim().split(/\\s+/);\n  const name = (parts.shift() || '').toLowerCase();\n  const command = commandMap[name];\n  if (!command || command.kind !== 'prefix') return;\n  try { await command.execute({ message, author: message.author, channel: message.channel, guild: message.guild, member: message.member, args: parts, content: message.content }); } catch (error) { console.error('[flow]', name, error); }\n});\nfor (const mod of events) {\n  client.on(mod.event, async (...args) => {\n    try { await mod.execute(mod.buildContext(...args)); } catch (error) { console.error('[flow]', mod.event, error); }\n  });\n}\nclient.on(Events.ClientReady, async () => {\n  for (const mod of modules) { try { await mod.run({ client }); } catch (error) { console.error('[flow]', error); } }\n  const token = process.env[project.tokenEnv || 'DISCORD_TOKEN'];\n  const data = commands.filter((c) => ['slash', 'user', 'message'].includes(c.kind)).map((c) => c.data);\n  if (token && data.length && process.env.FLOW_DRY_RUN !== '1') {\n    const rest = new REST({ version: '10' }).setToken(token);\n    const guild = process.env[project.guildIdEnv || 'GUILD_ID'];\n    const route = guild ? Routes.applicationGuildCommands(client.user.id, guild) : Routes.applicationCommands(client.user.id);\n    try { await rest.put(route, { body: data }); } catch (error) { console.error('[flow] registration failed', error); }\n  }\n});\nprocess.on('unhandledRejection', (error) => console.error('[flow] unhandled rejection', error));\nif (process.env.FLOW_DRY_RUN !== '1') {\n  const token = process.env[project.tokenEnv || 'DISCORD_TOKEN'];\n  if (!token) console.error('[flow] Discord token is not set');\n  else client.login(token).catch((error) => { console.error('[flow] login failed', error); process.exitCode = 1; });\n}\n`;
+  files['main.js'] = `${webhookRoutes.length ? `import { __flowWebhookReady } from './webhooks.js';\nvoid __flowWebhookReady;\n` : ''}import 'dotenv/config';\nimport { Events, REST, Routes } from 'discord.js';\nimport { client } from './client.js';\nimport { flow } from './runtime-context.js';\nimport { project } from './config.js';\nimport { commands } from './commands/index.js';\nimport { events } from './events/index.js';\nimport { modules } from './modules/index.js';\nimport { functions } from './functions/index.js';\n\nconst commandMap = Object.create(null);\nfor (const command of commands) commandMap[command.name] = command;\nfor (const fn of functions) flow.functions[fn.name] = (params, parent) => fn.run(params, parent);\nclient.on(Events.InteractionCreate, async (interaction) => {\n  let name = null;\n  if (interaction.isChatInputCommand?.() || interaction.isUserContextMenuCommand?.() || interaction.isMessageContextMenuCommand?.()) name = interaction.commandName;\n  if (name && commandMap[name]) {\n    try { await commandMap[name].execute(interaction); } catch (error) { console.error('[flow]', name, error); }\n  }\n});\nclient.on(Events.MessageCreate, async (message) => {\n  if (!message || message.author?.bot || !message.content) return;\n  const prefix = process.env[project.prefixEnv || 'PREFIX'] || project.prefix || '!';\n  if (!message.content.startsWith(prefix)) return;\n  const parts = message.content.slice(prefix.length).trim().split(/\\s+/);\n  const name = (parts.shift() || '').toLowerCase();\n  const command = commandMap[name];\n  if (!command || command.kind !== 'prefix') return;\n  try { await command.execute({ message, author: message.author, channel: message.channel, guild: message.guild, member: message.member, args: parts, content: message.content }); } catch (error) { console.error('[flow]', name, error); }\n});\nfor (const mod of events) {\n  client.on(mod.event, async (...args) => {\n    try { await mod.execute(mod.buildContext(...args)); } catch (error) { console.error('[flow]', mod.event, error); }\n  });\n}\nclient.on(Events.ClientReady, async () => {\n  for (const mod of modules) { try { await mod.run({ client }); } catch (error) { console.error('[flow]', error); } }\n  const token = process.env[project.tokenEnv || 'DISCORD_TOKEN'];\n  const data = commands.filter((c) => ['slash', 'user', 'message'].includes(c.kind)).map((c) => c.data);\n  if (token && data.length && process.env.FLOW_DRY_RUN !== '1') {\n    const rest = new REST({ version: '10' }).setToken(token);\n    const guild = process.env[project.guildIdEnv || 'GUILD_ID'];\n    const route = guild ? Routes.applicationGuildCommands(client.user.id, guild) : Routes.applicationCommands(client.user.id);\n    try { await rest.put(route, { body: data }); } catch (error) { console.error('[flow] registration failed', error); }\n  }\n});\nprocess.on('unhandledRejection', (error) => console.error('[flow] unhandled rejection', error));\nif (process.env.FLOW_DRY_RUN !== '1') {\n  const token = process.env[project.tokenEnv || 'DISCORD_TOKEN'];\n  if (!token) console.error('[flow] Discord token is not set');\n  else client.login(token).catch((error) => { console.error('[flow] login failed', error); process.exitCode = 1; });\n}\n`;
   return files;
 }
 
@@ -1164,7 +1388,7 @@ export function compileFlow(content, options = {}) {
   const codeMap = [];
   let compiled;
   try {
-    compiled = asArray(project.scripts).filter((s) => s.enabled).map((s) => compileScript(s, project, diagnostics, codeMap));
+    compiled = asArray(project.scripts).filter((s) => s.enabled).map((s, index) => compileScript(s, project, diagnostics, codeMap, index));
   } catch (error) {
     diag(diagnostics, 'error', 'flow.compile-exception', `Compiler failed: ${error.message}`);
     return { ok: false, diagnostics, errors: diagnostics.filter((d) => d.severity === 'error'), project, scripts: [], code: null, modular: null, codeMap: [] };

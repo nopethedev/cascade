@@ -3,14 +3,15 @@
    runtime operation the compiler emits. Keep this file browser-safe. */
 
 import { FLOW_EXTRA_NODES } from './blocks-extra.mjs';
+import { FLOW_CORE_NODES } from './nodes-core.mjs';
 
 const EXEC = 'exec';
 const T = {
-  any: 'any', string: 'string', number: 'number', boolean: 'boolean', json: 'json',
+  any: 'any', string: 'string', number: 'number', boolean: 'boolean', json: 'json', array: 'array', object: 'object',
   interaction: 'Interaction', message: 'Message', user: 'User', member: 'GuildMember',
   channel: 'Channel', guild: 'Guild', role: 'Role', modal: 'Modal', embed: 'Embed',
   component: 'Component', client: 'Client', voice: 'VoiceState', thread: 'Thread',
-  function: 'Function',
+  function: 'Function', database: 'Database', error: 'Error', date: 'date',
 };
 
 const COLORS = {
@@ -28,6 +29,13 @@ const COLORS = {
   Scripts: '#eab308',
   Runtime: '#94a3b8',
   Testing: '#64748b',
+  Bot: '#0ea5e9',
+  Variables: '#facc15',
+  Strings: '#a3e635',
+  Math: '#fbbf24',
+  Arrays: '#4ade80',
+  Objects: '#2dd4bf',
+  Dates: '#fb923c',
 };
 
 const pin = (id, label, type = 'any', extra = {}) => ({ id, label, type, kind: 'data', ...extra });
@@ -49,6 +57,14 @@ function node(type, title, category, operation, options = {}) {
     special: options.special || null,
     width: options.width || 220,
     source: options.source || null,
+    aliases: options.aliases || [],
+    keywords: options.keywords || [],
+    permissions: options.permissions || [],
+    intents: options.intents || [],
+    examples: options.examples || [],
+    errors: options.errors || [],
+    hidden: options.hidden === true,
+    deprecated: options.deprecated || '',
   };
 }
 
@@ -75,7 +91,7 @@ const dataNode = (type, title, category, operation, outputs, fields = [], descri
   inputs: [], outputs, fields, description, special: 'data',
 });
 
-export const NODE_LIBRARY = [
+const BASE_NODES = [
   // ------------------------------------------------------------------ events
   entry('event-ready', 'Ready', 'Events', [pin('client', 'Client', 'Client')], 'Runs once when the gateway client becomes ready.'),
   entry('event-message', 'Message Create', 'Events', [
@@ -312,9 +328,10 @@ export const NODE_LIBRARY = [
     fields: [field('maxIterations', 'Max iterations', 'number', { default: 10000, min: 1 })],
   }),
   action('delay', 'Delay', 'Logic', 'logic.delay', [pin('ms', 'Milliseconds', 'number')], [field('ms', 'Milliseconds', 'number', { default: 1000, min: 0 })], { icon: 'DL' }),
-  node('try-catch', 'Try / Catch', 'Logic', 'logic.try', {
+  node('try-catch', 'Try / Catch / Finally', 'Logic', 'logic.try', {
     special: 'try', icon: 'TC', inputs: [exec('exec')],
-    outputs: [exec('body', 'Try'), exec('catch', 'Catch')], fields: [],
+    outputs: [exec('body', 'Try'), exec('catch', 'Catch'), exec('finally', 'Finally')], fields: [],
+    description: 'Runs the try branch; errors jump to Catch. Finally always runs before continuing.',
   }),
   node('try-end', 'End Try', 'Logic', 'logic.tryEnd', {
     special: 'tryEnd', icon: 'TE', inputs: [exec('exec')], outputs: [exec('next')], fields: [],
@@ -341,10 +358,17 @@ export const NODE_LIBRARY = [
     field('body', 'Async JS body', 'textarea', { rows: 7, default: 'return { value: input };', code: true }),
     field('returnType', 'Return type', 'select', { options: ['any', 'string', 'number', 'boolean', 'json'], default: 'any' }),
   ], { outputs: [pin('function', 'Function', 'Function')], icon: 'FN' }),
+  node('function-entry', 'Function Entry', 'Logic', 'entry', {
+    special: 'entry', icon: 'FN', description: 'Entry point for a reusable function script. Parameters become output pins.',
+    inputs: [],
+    outputs: [exec('next'), pin('params', 'Parameters', 'json')],
+  }),
   node('function-call', 'Call Function', 'Logic', 'script.callFunction', {
     special: 'data', icon: 'FC', inputs: [pin('args', 'Arguments', 'json')],
-    outputs: [pin('result', 'Result', 'any')],
-    fields: [field('name', 'Function name', 'text', { default: 'myFunction', required: true })],
+    outputs: [pin('result', 'Result', 'any'), pin('error', 'Error', 'Error')],
+    fields: [field('name', 'Function name', 'text', { default: 'myFunction', required: true }), field('args', 'Arguments (JSON)', 'json', { rows: 2, default: {} })],
+    description: 'Calls a Function script by name. Its typed parameters become input pins automatically.',
+    aliases: ['call function', 'run function', 'invoke'],
   }),
   node('custom-code', 'Custom JavaScript', 'Logic', 'script.custom', {
     special: 'data', icon: 'JS', inputs: [pin('args', 'Arguments', 'json')],
@@ -513,7 +537,15 @@ export const NODE_LIBRARY = [
   action('test-assert', 'Test Assertion', 'Testing', 'test.assert', [pin('actual', 'Actual', 'any'), pin('expected', 'Expected', 'any')], [field('message', 'Description', 'text', { default: 'value matches' })], { icon: 'TA' }),
 ];
 
-NODE_LIBRARY.push(...FLOW_EXTRA_NODES);
+/* The overhaul definitions replace older nodes with the same type id while
+   keeping every saved graph's type name valid. Generated discord.invoke blocks
+   stay available but duplicates of a richer core node are hidden from pickers. */
+const CORE_TYPES = new Set(FLOW_CORE_NODES.map((def) => def.type));
+export const NODE_LIBRARY = [
+  ...BASE_NODES.map((def) => (CORE_TYPES.has(def.type) ? null : def)).filter(Boolean),
+  ...FLOW_CORE_NODES,
+  ...FLOW_EXTRA_NODES,
+];
 
 export const NODE_BY_TYPE = new Map(NODE_LIBRARY.map((n) => [n.type, n]));
 export const NODE_CATEGORIES = [...new Set(NODE_LIBRARY.map((n) => n.category))];
@@ -543,6 +575,16 @@ export const EVENTS = {
   roleDelete: { node: 'event-role-delete', discord: 'RoleDelete', context: 'role' },
   inviteCreate: { node: 'event-invite-create', discord: 'InviteCreate', context: 'invite' },
   error: { node: 'event-client-error', discord: 'Error', context: 'error' },
+  slashCommand: { node: 'event-command', discord: 'InteractionCreate', context: 'command', filter: 'isChatInputCommand' },
+  buttonInteraction: { node: 'event-button', discord: 'InteractionCreate', context: 'component', filter: 'isButton' },
+  selectInteraction: { node: 'event-select', discord: 'InteractionCreate', context: 'component', filter: 'isSelectMenu' },
+  modalSubmit: { node: 'event-modal', discord: 'InteractionCreate', context: 'modal', filter: 'isModalSubmit' },
+  roleUpdate: { node: 'event-role-update', discord: 'RoleUpdate', context: 'roleUpdate' },
+  channelUpdate: { node: 'event-channel-update', discord: 'ChannelUpdate', context: 'channelUpdate' },
+  guildDelete: { node: 'event-guild-remove', discord: 'GuildDelete', context: 'guild' },
+  scheduledEventCreate: { node: 'event-scheduled', discord: 'GuildScheduledEventCreate', context: 'scheduled' },
+  scheduledEventUpdate: { node: 'event-scheduled', discord: 'GuildScheduledEventUpdate', context: 'scheduled' },
+  scheduledEventDelete: { node: 'event-scheduled', discord: 'GuildScheduledEventDelete', context: 'scheduled' },
 };
 
 export const COMMAND_TYPES = {
@@ -553,3 +595,122 @@ export const COMMAND_TYPES = {
 };
 
 export const CATEGORY_COLORS = COLORS;
+
+/* ------------------------------------------------------------- documentation */
+
+/** Return the pins for a node, including pins generated from a Function script. */
+export function pinsFor(node, ctx = {}) {
+  const def = ctx.defOf ? ctx.defOf(node) : NODE_BY_TYPE.get(node?.type);
+  if (!def) return { inputs: [], outputs: [] };
+  if (def.type === 'function-entry') {
+    const params = Array.isArray(ctx.script?.params) ? ctx.script.params : [];
+    return {
+      inputs: def.inputs || [],
+      outputs: [
+        ...(def.outputs || []).filter((p) => p.id !== 'params'),
+        ...params.map((param) => pin(`param:${param.name}`, `${param.name} · ${param.type || 'any'}`, param.type || 'any', { required: param.required !== false })),
+      ],
+    };
+  }
+  if (def.type === 'function-call') {
+    const name = node.config?.name;
+    const fn = (ctx.scripts || []).find((s) => s.type === 'function' && s.name === name);
+    const params = Array.isArray(fn?.params) ? fn.params : [];
+    return {
+      inputs: [
+        ...(def.inputs || []),
+        ...params.map((param) => pin(`param:${param.name}`, `${param.name} · ${param.type || 'any'}`, param.type || 'any', { required: param.required !== false })),
+      ],
+      outputs: def.outputs || [],
+    };
+  }
+  return { inputs: def.inputs || [], outputs: def.outputs || [] };
+}
+
+export function nodeAliases(def) {
+  if (!def) return [];
+  const words = String(def.title || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().split(/\s+/);
+  const operation = String(def.operation || '').split('.').pop()?.replace(/([a-z])([A-Z])/g, '$1 $2') || '';
+  return [...new Set([...(def.aliases || []), ...(def.keywords || []), def.type.replace(/^dcx-/, '').replace(/-/g, ' '), operation.toLowerCase(), words.slice(0, 3).join(' ')])].filter(Boolean);
+}
+
+function fuzzyScore(haystack, needle) {
+  let index = 0;
+  let score = 0;
+  let streak = 0;
+  for (const char of needle) {
+    const found = haystack.indexOf(char, index);
+    if (found === -1) return 0;
+    streak = found === index ? streak + 1 : 1;
+    score += streak;
+    index = found + 1;
+  }
+  return score;
+}
+
+/** Search the registry with exact, token and fuzzy matching plus aliases. */
+export function searchNodeDefs(query, options = {}) {
+  const { limit = 60, category = '', includeHidden = false, defs = NODE_LIBRARY } = options;
+  const q = String(query || '').trim().toLowerCase();
+  const pool = defs.filter((def) => (includeHidden || !def.hidden) && (!category || category === 'All' || def.category === category));
+  if (!q) return pool.slice(0, limit);
+  const tokens = q.split(/\s+/).filter(Boolean);
+  const scored = [];
+  for (const def of pool) {
+    const title = String(def.title || '').toLowerCase();
+    const haystack = [title, def.type, def.category, def.description, ...nodeAliases(def)].join(' ').toLowerCase();
+    if (!tokens.every((token) => haystack.includes(token) || fuzzyScore(haystack, token) > 0)) continue;
+    let score = 0;
+    if (title === q || def.type === q) score += 1000;
+    if (title.startsWith(q)) score += 300;
+    if (title.includes(q)) score += 150;
+    for (const alias of nodeAliases(def)) {
+      if (alias === q) score += 220;
+      else if (alias.startsWith(q)) score += 90;
+      else if (alias.includes(q)) score += 40;
+    }
+    for (const token of tokens) if (title.includes(token)) score += 30;
+    score += fuzzyScore(haystack, q) / 10;
+    scored.push({ def, score });
+  }
+  scored.sort((a, b) => b.score - a.score || a.def.title.localeCompare(b.def.title));
+  return scored.slice(0, limit).map((entry) => entry.def);
+}
+
+/** Structured documentation for one node definition, generated from the same
+ *  object the compiler and canvas use. */
+export function docsFor(def, ctx = {}) {
+  if (!def) return null;
+  const pins = pinsFor({ type: def.type, config: {} }, { ...ctx, defOf: () => def });
+  const fieldDocs = (def.fields || []).filter((field) => !field.hidden).map((field) => ({
+    key: field.key,
+    label: field.label,
+    type: field.type,
+    default: field.default,
+    help: field.help || '',
+    required: !!field.required,
+  }));
+  const usage = `${def.title}: ${def.description || 'No description yet.'}`;
+  return {
+    type: def.type,
+    title: def.title,
+    category: def.category,
+    description: def.description || '',
+    inputs: pins.inputs,
+    outputs: pins.outputs,
+    fields: fieldDocs,
+    permissions: def.permissions || [],
+    intents: def.intents || [],
+    examples: def.examples || [],
+    errors: def.errors || [],
+    aliases: nodeAliases(def),
+    deprecated: def.deprecated || '',
+    usage,
+  };
+}
+
+/** Every node as searchable plain text (used by MCP and the docs panel). */
+export function nodeDocIndex() {
+  return NODE_LIBRARY.filter((def) => !def.hidden).map((def) => docsFor(def));
+}
+

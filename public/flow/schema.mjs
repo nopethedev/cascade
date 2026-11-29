@@ -4,7 +4,7 @@
 
 export const FLOW_SCHEMA_VERSION = 1;
 
-export const SCRIPT_TYPES = ['main', 'command', 'event', 'module'];
+export const SCRIPT_TYPES = ['main', 'command', 'event', 'module', 'function'];
 export const COMMAND_KINDS = ['slash', 'prefix', 'user', 'message'];
 
 export function flowId(prefix = 'n') {
@@ -14,12 +14,15 @@ export function flowId(prefix = 'n') {
 }
 
 export function blankScript(id = flowId('s'), name = 'Main', type = 'main') {
-  const entryType = type === 'event' ? 'event-message' : type === 'command' ? 'command-entry' : 'main-entry';
+  const entryType = type === 'event' ? 'event-message'
+    : type === 'command' ? 'command-entry'
+      : type === 'function' ? 'function-entry' : 'main-entry';
   return {
     id,
     name,
     type,
     folder: '',
+    description: '',
     enabled: true,
     event: 'messageCreate',
     command: {
@@ -34,6 +37,8 @@ export function blankScript(id = flowId('s'), name = 'Main', type = 'main') {
       defer: false,
       ephemeral: false,
     },
+    params: [],
+    returns: 'any',
     exports: { variables: [], functions: [] },
     imports: [],
     permissions: { roles: [], users: [] },
@@ -93,9 +98,18 @@ export function normalizeScript(script, index = 0) {
     id: String(source.id || base.id),
     name: String(source.name || base.name).slice(0, 80),
     folder: String(source.folder || ''),
+    description: String(source.description || ''),
     enabled: source.enabled !== false,
     event: String(source.event || base.event),
     command: { ...base.command, ...asObject(source.command), options: asArray(source.command?.options) },
+    params: asArray(source.params).map((p) => ({
+      name: String(p?.name || 'arg').replace(/[^A-Za-z0-9_]/g, '_').slice(0, 40) || 'arg',
+      type: String(p?.type || 'any'),
+      description: String(p?.description || ''),
+      required: p?.required !== false,
+      default: p?.default,
+    })),
+    returns: String(source.returns || 'any'),
     exports: {
       variables: asArray(source.exports?.variables),
       functions: asArray(source.exports?.functions),
