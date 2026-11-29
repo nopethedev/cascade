@@ -1,222 +1,47 @@
-/* Cascade block workspace — a Blockly-faithful light theme shared by Flow and Game Studio. */
+/* Cascade block workspace — real Blockly hosted inside Flow and Game Studio.
+ * Blockly ships and injects its own styles; this file only gives its container
+ * a size, keeps the host hidden when the node view is active, and hides the
+ * node-only toolbar controls while blocks are shown.
+ */
 
 .blk-host {
-  position: relative; flex: 1; min-height: 0; display: flex;
-  background: #f9f9f9; color: #222;
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+  background: #f9f9f9;
   font-family: "Helvetica Neue", Helvetica, Arial, sans-serif;
 }
-.blk-shell { display: flex; flex: 1; min-width: 0; min-height: 0; position: relative; }
-
-/* ---------------------------------------------------------------- toolbox */
-.blk-toolbox {
-  width: 164px; flex: 0 0 164px; min-height: 0; overflow-y: auto; overflow-x: hidden;
-  background: #f7f7f7; border-right: 1px solid #dedede;
-  padding: 8px 0 20px; scrollbar-width: thin;
+.blk-host > .injectionDiv {
+  position: absolute;
+  inset: 0;
 }
-.blk-cats { display: flex; flex-direction: column; }
-.blk-cat-head {
-  display: flex; align-items: center; gap: 10px; width: 100%; height: 40px;
-  padding: 0 10px; border: 0; background: transparent; color: #222;
-  font: 400 13px/1 "Helvetica Neue", Helvetica, Arial, sans-serif;
-  text-align: left; cursor: pointer;
+.blk-host .blocklySvg {
+  background: #f9f9f9;
 }
-.blk-cat-head:hover { background: #efefef; }
-.blk-cat-head.on { background: #e6e6e6; font-weight: 500; }
-.blk-cat-swatch {
-  width: 24px; height: 24px; flex: 0 0 24px; border-radius: 4px;
-  background: var(--blk, #5b80a6);
-  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, .22), 0 1px 0 rgba(0, 0, 0, .08);
+/* The editor shell is dark; keep Blockly's own toolbox readable. */
+.blk-host .blocklyToolboxCategory,
+.blk-host .blocklyToolboxCategoryLabel,
+.blk-host .blocklyTreeLabel {
+  color: #222;
 }
-
-/* ---------------------------------------------------------------- flyout */
-.blk-flyout {
-  position: absolute; left: 164px; top: 0; bottom: 0; width: 258px; z-index: 6;
-  background: #fbfbfb; border-right: 1px solid #d8d8d8;
-  box-shadow: 6px 0 14px rgba(0, 0, 0, .12);
-  overflow-y: auto; overflow-x: hidden; padding: 10px 0 30px;
-  scrollbar-width: thin;
+.blk-host .blocklyToolboxCategoryLabel {
+  font: 400 13px/1.3 "Helvetica Neue", Helvetica, Arial, sans-serif;
 }
-.blk-flyout[hidden] { display: none; }
-.blk-flyout-items { display: flex; flex-direction: column; }
-.blk-tool {
-  position: relative; display: block; width: fit-content; min-width: 130px; max-width: calc(100% - 24px);
-  margin: 0 12px 10px; min-height: 40px; padding: 9px 14px; border: 0; border-radius: 4px;
-  background: var(--blk, #5b80a6); color: #fff;
-  font: 700 10.5pt/1.2 "Helvetica Neue", Helvetica, Arial, sans-serif;
-  text-align: left; cursor: grab; box-shadow: 0 3px 0 var(--blk-dark, #3f5a78);
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+.blk-host .blocklyToolboxCategory:hover {
+  background: #ececec;
 }
-.blk-tool::before {
-  content: ""; position: absolute; left: 8px; top: 0; width: 15px; height: 4px;
-  background: #fbfbfb;
+.blk-unavailable {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  padding: 32px;
+  color: #b91c1c;
+  font-size: 13px;
 }
-.blk-tool::after {
-  content: ""; position: absolute; left: 8px; bottom: -4px; width: 15px; height: 4px;
-  background: var(--blk, #5b80a6);
-}
-.blk-tool:hover { filter: brightness(1.06); }
-.blk-tool:active { cursor: grabbing; }
-.blk-tool-empty { padding: 10px 14px; color: #777; font-size: 12px; }
-
-/* -------------------------------------------------------------- workspace */
-.blk-workspace { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
-.blk-canvas {
-  position: relative; flex: 1; min-height: 0; overflow: auto; scrollbar-width: none;
-  padding: 26px 30px 150px; outline: 0;
-  background-color: #f9f9f9;
-  background-image: radial-gradient(circle, #cfcfcf 1px, transparent 1.25px);
-  background-size: 24px 24px;
-}
-.blk-canvas::-webkit-scrollbar { width: 0; height: 0; }
-.blk-canvas.panning { cursor: grabbing; }
-.blk-canvas.blk-drop { box-shadow: inset 0 0 0 2px #f3b33d; }
-.blk-stacks { display: flex; flex-direction: column; gap: 24px; align-items: flex-start; min-width: min-content; }
-.blk-root-stack { display: flex; flex-direction: column; align-items: flex-start; }
-
-/* ---------------------------------------------------------------- blocks */
-.blk-block {
-  position: relative; display: flex; flex-direction: column; align-items: stretch;
-  width: max-content; margin: 0; padding: 0;
-  user-select: none; -webkit-user-select: none;
-}
-.blk-surface { position: relative; }
-.blk-shape { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
-.blk-shape .blk-main { fill: var(--blk, #5b80a6); }
-.blk-shape .blk-shadow { fill: var(--blk-dark, #3f5a78); }
-.blk-row {
-  position: relative; z-index: 1; display: flex; align-items: center; gap: 8px;
-  min-height: 40px; padding: 6px 10px; white-space: nowrap;
-}
-.blk-top { min-height: 40px; }
-.blk-title, .blk-label {
-  color: #fff; font: 700 11pt/1.2 "Helvetica Neue", Helvetica, Arial, sans-serif;
-  text-shadow: 0 1px 0 rgba(0, 0, 0, .08); white-space: nowrap;
-}
-.blk-label { font-weight: 700; opacity: .96; }
-.blk-field { display: inline-flex; align-items: center; gap: 5px; flex: 0 0 auto; }
-.blk-field input[type="text"], .blk-field input[type="number"], .blk-field select {
-  height: 26px; min-width: 34px; max-width: 220px; padding: 0 6px;
-  border: 0; border-radius: 4px; outline: 0;
-  background: #fff; color: #111;
-  font: 400 11pt/1 "Helvetica Neue", Helvetica, Arial, sans-serif;
-  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, .16);
-}
-.blk-field input[type="number"] { width: 62px; }
-.blk-field input[type="text"] { width: 108px; }
-.blk-field input[type="text"]:focus, .blk-field input[type="number"]:focus, .blk-field select:focus {
-  box-shadow: inset 0 0 0 2px #4c97ff;
-}
-.blk-field select { width: auto; padding-right: 18px; cursor: pointer; }
-.blk-check input {
-  appearance: none; -webkit-appearance: none; width: 20px; height: 20px; margin: 0;
-  border-radius: 4px; background: #fff; cursor: pointer;
-  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, .18);
-}
-.blk-check input:checked::after {
-  content: "✓"; display: block; margin-top: -1px; text-align: center;
-  color: #222; font: 700 15px/20px Arial, sans-serif;
-}
-.blk-color input {
-  width: 30px; height: 24px; padding: 0; border: 0; border-radius: 4px;
-  background: #fff; cursor: pointer;
-}
-
-/* inline value sockets */
-.blk-input { display: inline-flex; align-items: center; gap: 5px; flex: 0 0 auto; }
-.blk-socket {
-  display: inline-flex; align-items: center; justify-content: center;
-  min-width: 36px; min-height: 28px; padding: 0 1px; vertical-align: middle;
-  border-radius: 4px;
-}
-.blk-socket-empty {
-  display: block; width: 36px; height: 24px; border-radius: 4px; background: #fff;
-  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, .16);
-}
-.blk-socket.filled { min-width: 0; padding: 0; background: none; }
-.blk-socket.filled .blk-socket-empty { display: none; }
-.blk-socket.blk-drop { box-shadow: 0 0 0 2px #f3b33d, 0 0 10px #f3b33d; }
-.blk-socket.blk-drop .blk-socket-empty { background: #fff8e1; }
-
-/* hat and value blocks */
-.blk-hat .blk-top { min-height: 52px; }
-.blk-hat .blk-row { min-height: 52px; padding: 9px 10px 5px; }
-.blk-reporter { display: inline-flex; vertical-align: middle; margin: 0; max-width: none; }
-.blk-reporter .blk-top { min-height: 32px; }
-.blk-reporter .blk-row { min-height: 32px; padding: 4px 13px 4px 10px; }
-
-/* C-shaped statement slots */
-.blk-slots { display: flex; flex-direction: column; }
-.blk-slot { display: flex; flex-direction: column; }
-.blk-slot-label {
-  display: flex; align-items: center; height: 26px; margin-left: 16px; padding: 0 12px;
-  background: var(--blk, #5b80a6); color: #fff;
-  font: 700 10.5pt/1 "Helvetica Neue", Helvetica, Arial, sans-serif;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .1);
-}
-.blk-slot-label span { position: relative; z-index: 1; }
-.blk-slot-body { display: flex; align-items: stretch; min-height: 34px; }
-.blk-arm { width: 16px; flex: 0 0 16px; background: var(--blk, #5b80a6); align-self: stretch; }
-.blk-stack {
-  flex: 1 1 auto; min-width: 0; min-height: 34px; display: flex; flex-direction: column;
-  align-items: flex-start; padding: 4px 0 4px 8px;
-}
-.blk-stack.blk-drop, .blk-root-stack.blk-drop { outline: 2px solid #f3b33d; outline-offset: 2px; border-radius: 4px; }
-.blk-bottom { height: 16px; }
-.blk-selected > .blk-top .blk-shape, .blk-selected > .blk-bottom .blk-shape {
-  filter: drop-shadow(0 0 3px #f6c344);
-}
-.blk-dragging-block { opacity: .35; }
-
-/* continuation and unknown blocks */
-.blk-jump, .blk-unknown {
-  display: inline-flex; align-items: center; gap: 6px; min-height: 26px; margin: 2px 0;
-  padding: 3px 9px; border-radius: 4px;
-  background: #e9e9e9; color: #444; box-shadow: 0 2px 0 #c9c9c9;
-  font: 700 10pt/1.2 "Helvetica Neue", Helvetica, Arial, sans-serif;
-}
-.blk-jump span { color: #b26b00; }
-.blk-unknown { background: #f4d7d7; color: #8a1f1f; box-shadow: 0 2px 0 #d9b3b3; }
-
-/* drag ghost */
-.blk-ghost { position: fixed; left: 0; top: 0; z-index: 9999; pointer-events: none; }
-.blk-ghost-chip {
-  position: relative; display: inline-block; padding: 7px 12px; border-radius: 4px;
-  background: var(--blk, #5b80a6); color: #fff;
-  font: 700 10.5pt/1.2 "Helvetica Neue", Helvetica, Arial, sans-serif;
-  box-shadow: 0 4px 0 var(--blk-dark, #3f5a78), 0 8px 18px rgba(0, 0, 0, .22);
-}
-.blk-ghost-chip::after {
-  content: ""; position: absolute; left: 8px; bottom: -4px; width: 15px; height: 4px;
-  background: var(--blk, #5b80a6);
-}
-body.blk-dragging, body.blk-dragging * { cursor: grabbing !important; }
-
-/* ------------------------------------------------------- trash and zoom */
-.blk-controls {
-  position: absolute; right: 16px; bottom: 16px; z-index: 8;
-  display: flex; flex-direction: column; align-items: center; gap: 10px;
-}
-.blk-zoom {
-  display: flex; flex-direction: column; overflow: hidden;
-  background: #fff; border: 1px solid #d0d0d0; border-radius: 4px;
-  box-shadow: 0 2px 6px rgba(0, 0, 0, .14);
-}
-.blk-zoom button {
-  width: 28px; height: 28px; border: 0; background: #fff; color: #333;
-  font: 400 17px/1 Arial, sans-serif; cursor: pointer; padding: 0;
-}
-.blk-zoom button + button { border-top: 1px solid #e2e2e2; }
-.blk-zoom button:hover { background: #f1f1f1; }
-.blk-zoom button svg { width: 15px; height: 15px; fill: none; stroke: #444; stroke-width: 2; stroke-linecap: round; }
-.blk-trash {
-  width: 46px; height: 50px; display: flex; align-items: flex-end; justify-content: center;
-  cursor: default; transition: transform .12s ease;
-}
-.blk-trash svg { width: 38px; height: 44px; fill: #6a6a6a; filter: drop-shadow(0 1px 0 #fff); }
-.blk-trash.hot { transform: scale(1.15); }
-.blk-trash.hot svg { fill: #c0392b; }
-
-.blk-status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 
 /* ------------------------------------------------------- mode switch */
 .blk-switch { display: inline-flex; flex: 0 0 auto; border: 1px solid #262e3f; border-radius: 6px; overflow: hidden; }
@@ -227,13 +52,6 @@ body.blk-dragging, body.blk-dragging * { cursor: grabbing !important; }
 .blk-switch button + button { border-left: 1px solid #262e3f; }
 .blk-switch button.on { background: #f43f5e; color: #fff; }
 .blk-switch button:not(.on):hover { background: #171d28; color: #fff; }
-
-@media (max-width: 860px) {
-  .blk-toolbox { width: 140px; flex-basis: 140px; }
-  .blk-flyout { left: 140px; width: 230px; }
-  .blk-row { gap: 6px; padding-left: 8px; padding-right: 8px; }
-  .blk-field input[type="text"] { width: 92px; }
-}
 
 /* Node-only tools are meaningless in block mode. */
 .flow-topbar.blocks-mode #flow-add-node,
@@ -260,3 +78,7 @@ body.blk-dragging, body.blk-dragging * { cursor: grabbing !important; }
 .gs-graph-wrap.blocks-mode .gs-graph-nodes,
 .gs-graph-wrap.blocks-mode .gs-graph-edges,
 .gs-graph-wrap.blocks-mode .gs-graph-empty { display: none !important; }
+
+@media (max-width: 860px) {
+  .blk-switch button { padding: 4px 7px; }
+}

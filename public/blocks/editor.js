@@ -1,846 +1,627 @@
-/* Cascade block editor — a hand-built Blockly-style workspace.
+/* Cascade block workspace — powered by Blockly.
  *
- * Deliberately not Blockly: the workspace renders the project's own block
- * registry, keeps the graph as the source of truth and shares its converter
- * (./model.mjs) with the server tests. Blocks are DOM elements with drawn SVG
- * puzzle paths; dragging uses pointer events with drop targets, so it also
- * works with touch and pen input.
+ * The node graph stays the source of truth. Blockly is the editor: every
+ * registry definition becomes a Blockly block, every saved graph is loaded
+ * into a workspace, and every workspace edit is converted back through
+ * ./model.mjs. Flow and Game Studio therefore share one real Blockly canvas
+ * instead of a look-alike.
  */
+
 import {
-  blocksFromGraph, graphFromBlocks, paletteGroups, controlLayout, dataPins,
-  createBlock, cloneBlockDeep, walkBlocks, isReporter, defCategory, blockShape,
+  blocksFromGraph, paletteGroups, controlLayout, dataPins,
+  isHat, isReporter, blockShape, walkBlocks,
 } from './model.mjs';
 
-const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const asArray = (value) => (Array.isArray(value) ? value : []);
-const SYNTHETIC = /^(ref_|jump_|unknown_|deep_|blk_)/;
+const HEX = /^#[0-9a-f]{6}$/i;
+const FALLBACK_COLOUR = '#5b80a6';
+const FIELD = 'F_';
+const VALUE = 'V_';
+const SLOT = 'S_';
+const REF_TYPE = 'cascade_ref';
+const JUMP_TYPE = 'cascade_jump';
+const LITERAL_TYPE = 'cascade_literal';
+const UNKNOWN_TYPE = 'cascade_unknown';
+const MAX_ROW_ARGS = 8;
 
-/* Blockly's classic theme is built from evenly saturated hues. */
-const CATEGORY_HUES = {
-  Events: 330, Commands: 290, Messages: 210, Components: 160, Guild: 20,
-  Members: 330, Threads: 160, Voice: 230, Automod: 0, Runtime: 260,
-  Integrations: 45, Music: 195, Database: 120, Data: 120, AI: 290,
-  Logic: 210, Scripts: 45, Testing: 20,
-  Lifecycle: 330, Physics: 230, UI: 160, Input: 210, Animation: 290,
-  Transform: 260, Object: 20, Audio: 195, Camera: 45, Movement: 120,
-  '3D Physics': 230, '3D Transform': 260, '3D Math': 230, '3D Camera': 45,
-  '3D Object': 20, '3D Animation': 290, '3D Audio': 195, '3D Effects': 160,
-  '3D Game': 120,
-};
-
-function hsvToHex(hue, saturation = 0.45, value = 0.65 * 255) {
-  const sextant = Math.floor(hue / 60);
-  const remainder = hue / 60 - sextant;
-  const val1 = value * (1 - saturation);
-  const val2 = value * (1 - saturation * remainder);
-  const val3 = value * (1 - saturation * (1 - remainder));
-  let red = value; let green = value; let blue = value;
-  switch (sextant) {
-    case 1: red = val2; green = value; blue = val1; break;
-    case 2: red = val1; green = value; blue = val3; break;
-    case 3: red = val1; green = val2; blue = value; break;
-    case 4: red = val3; green = val1; blue = value; break;
-    case 5: red = value; green = val1; blue = val2; break;
-    default: red = value; green = val3; blue = val1;
-  }
-  return `#${[red, green, blue].map((part) => Math.floor(part).toString(16).padStart(2, '0')).join('')}`;
-}
-
-function blend(hex, towards, factor) {
-  const from = hex.replace('#', '').match(/../g).map((part) => parseInt(part, 16));
-  const to = towards.replace('#', '').match(/../g).map((part) => parseInt(part, 16));
-  return `#${from.map((part, index) => Math.round(part + (to[index] - part) * factor).toString(16).padStart(2, '0')).join('')}`;
-}
-
-function themeFor(def) {
-  const hue = CATEGORY_HUES[defCategory(def)] ?? 230;
-  const primary = hsvToHex(hue);
-  return { primary, dark: blend(primary, '#000000', 0.35) };
-}
-
-/* Blockly geometry: 8px corners, 15 × 4px puzzle notch, 8px from the left. */
-const R = 8;
-const NW = 15;
-const NH = 4;
-const NX = 8;
-
-function statementPath(w, h, { notch = true, tab = true, squareBottom = false } = {}) {
-  const bodyH = h - (tab ? NH : 0);
-  const br = squareBottom ? 0 : R;
-  let d = `M ${R} 0`;
-  if (notch) d += ` H ${NX} V ${NH} H ${NX + NW} V 0`;
-  d += ` H ${Math.max(R, w - R)} Q ${w} 0 ${w} ${R} V ${Math.max(R, bodyH - br)}`;
-  if (br) d += ` Q ${w} ${bodyH} ${w - br} ${bodyH}`;
-  else d += ` V ${bodyH} H 0 V ${R} Q 0 0 ${R} 0 Z`;
-  if (br) {
-    if (tab) d += ` H ${NX + NW} V ${h} H ${NX} V ${bodyH}`;
-    d += ` H ${br} Q 0 ${bodyH} 0 ${bodyH - br} V ${R} Q 0 0 ${R} 0 Z`;
-  }
-  return d;
-}
-
-function controlTopPath(w, h) {
-  const bodyH = h;
-  let d = `M ${R} 0 H ${NX} V ${NH} H ${NX + NW} V 0 H ${Math.max(R, w - R)} Q ${w} 0 ${w} ${R} V ${bodyH} H 0 V ${R} Q 0 0 ${R} 0 Z`;
-  return d;
-}
-
-function bottomPath(w, h) {
-  const bodyH = h - NH;
-  return `M 0 0 H ${w} V ${bodyH - R} Q ${w} ${bodyH} ${w - R} ${bodyH} H ${NX + NW} V ${h} H ${NX} V ${bodyH} H ${R} Q 0 ${bodyH} 0 ${bodyH - R} Z`;
-}
-
-function hatPath(w, h, tab = true) {
-  const bodyH = h - (tab ? NH : 0);
-  const top = `M 0 ${R + 8} C 0 2, 8 0, 20 0 H ${Math.max(R, w - R)} Q ${w} 0 ${w} ${R}`;
-  if (!tab) return `${top} V ${bodyH} H 0 V ${R + 8} Z`;
-  return `${top} V ${bodyH - R} Q ${w} ${bodyH} ${w - R} ${bodyH} H ${NX + NW} V ${h} H ${NX} V ${bodyH} H ${R} Q 0 ${bodyH} 0 ${bodyH - R} V ${R + 8} Z`;
-}
-
-function reporterPath(w, h) {
-  const mid = h / 2;
-  return `M ${R} 0 H ${w - R} Q ${w} 0 ${w} ${R} V ${mid - 7} L ${w - 3} ${mid - 2} V ${mid + 2} L ${w} ${mid + 7} V ${h - R} Q ${w} ${h} ${w - R} ${h} H ${R} Q 0 ${h} 0 ${h - R} V ${R} Q 0 0 ${R} 0 Z`;
-}
-
-function pathFor(shape, w, h) {
-  if (shape === 'hat') return hatPath(w, h, true);
-  if (shape === 'hat-control-top') return hatPath(w, h, false);
-  if (shape === 'control-top') return controlTopPath(w, h);
-  if (shape === 'bottom') return bottomPath(w, h);
-  if (shape === 'reporter') return reporterPath(w, h);
-  return statementPath(w, h);
-}
+const encodeType = (type) => `cascade_${String(type).replace(/[^A-Za-z0-9]/g, (ch) => `_${ch.charCodeAt(0).toString(16)}`)}`;
 
 export function createBlockEditor(options) {
   const {
-    host, profile = 'flow', getDefs, getDef, newId,
-    onApply = () => {}, onBeforeEdit = () => {}, onStatus = () => {}, readOnly = false,
+    host, profile = 'flow', getDefs, getDef, readOnly = false,
+    onApply = () => {}, onBeforeEdit = () => {},
   } = options;
+  const Blockly = window.Blockly;
 
+  const defCache = new Map();
+  const defByType = new Map();
+  const layoutCache = new Map();
+  let workspace = null;
+  let resizeObserver = null;
+  let toolboxSignature = '';
+  let loadedScriptId = '';
+  let loadedSignature = '';
   let stacks = [];
   let warnings = [];
-  let removed = new Set();
-  let selectedId = null;
-  let activeCategory = null;
-  let signature = '';
+  let lastIds = new Set();
   let applying = false;
-  let applyTimer = 0;
-  let drag = null;
-  let pan = null;
-  let zoom = 1;
+  let pending = false;
+  let pendingSnapshot = false;
+  let timer = 0;
+  let destroyed = false;
 
-  host.classList.add('blk-host');
-  host.innerHTML = `
-    <div class="blk-shell">
-      <aside class="blk-toolbox" aria-label="Block toolbox">
-        <div class="blk-cats" data-blk="cats"></div>
-      </aside>
-      <div class="blk-flyout" data-blk="flyout" hidden>
-        <div class="blk-flyout-items" data-blk="flyout-items"></div>
-      </div>
-      <div class="blk-workspace">
-        <div class="blk-canvas" data-blk="canvas" tabindex="0">
-          <div class="blk-stacks" data-blk="stacks"></div>
-        </div>
-        <div class="blk-controls">
-          <div class="blk-zoom">
-            <button type="button" data-blk="zoom-in" title="Zoom in">+</button>
-            <button type="button" data-blk="zoom-out" title="Zoom out">−</button>
-            <button type="button" data-blk="zoom-reset" title="Center workspace"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5"/></svg></button>
-          </div>
-          <div class="blk-trash" data-blk="trash" data-trash aria-label="Delete blocks">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6l1 2h4v2H4V5h4l1-2Zm-2 6h10l-1 12H8L7 9Zm3 2v8h1v-8h-1Zm3 0v8h1v-8h-1Z"/></svg>
-          </div>
-        </div>
-        <div class="blk-status" data-blk="status" hidden></div>
-      </div>
-    </div>`;
-
-  const $ = (name) => host.querySelector(`[data-blk="${name}"]`);
-  const canvas = $('canvas');
-  const stacksHost = $('stacks');
-  const catsHost = $('cats');
-  const flyout = $('flyout');
-  const flyoutItems = $('flyout-items');
-  const statusEl = $('status');
-  const trashEl = $('trash');
-  const controlsEl = host.querySelector('.blk-controls');
-
-  /* ---------------------------------------------------------------------- */
-  /* Registry helpers                                                       */
-  /* ---------------------------------------------------------------------- */
-
-  function defs() {
-    return asArray(typeof getDefs === 'function' ? getDefs() : getDefs);
+  if (!Blockly) {
+    host.innerHTML = '<div class="blk-unavailable">Blockly could not be loaded. Reload the editor.</div>';
+    return {
+      load() {}, commit() {}, destroy() {}, render() {}, program: () => ({ stacks: [], removed: [] }),
+      get stacks() { return []; }, get warnings() { return []; }, get busy() { return false; },
+    };
   }
+
+  const defs = () => asArray(typeof getDefs === 'function' ? getDefs() : getDefs);
+
   function def(type) {
-    return (typeof getDef === 'function' ? getDef(type) : null) || defs().find((item) => item.type === type) || null;
-  }
-  function status(text) {
-    statusEl.textContent = text;
-    onStatus(text);
-  }
-
-  function locate(id) {
-    let found = null;
-    const visitSocket = (block, owner, pin) => {
-      if (!block) return false;
-      if (block.id === id) { found = { block, list: null, index: -1, owner, slotId: null, socketPin: pin }; return true; }
-      for (const [childPin, socket] of Object.entries(block.inputs || {})) {
-        if (socket?.block && visitSocket(socket.block, block, childPin)) return true;
-      }
-      return false;
-    };
-    const visitList = (list, owner, slotId) => {
-      for (let index = 0; index < list.length; index += 1) {
-        const block = list[index];
-        if (block.id === id) { found = { block, list, index, owner, slotId }; return true; }
-        for (const [pin, socket] of Object.entries(block.inputs || {})) {
-          if (socket?.block && visitSocket(socket.block, block, pin)) return true;
-        }
-        for (const [slot, childList] of Object.entries(block.slots || {})) {
-          if (visitList(asArray(childList), block, slot)) return true;
-        }
-      }
-      return false;
-    };
-    for (const stack of stacks) if (visitList(stack, null, null)) break;
+    if (defCache.has(type)) return defCache.get(type);
+    const found = (typeof getDef === 'function' ? getDef(type) : null)
+      || defs().find((item) => item?.type === type)
+      || null;
+    defCache.set(type, found);
     return found;
   }
 
-  function eachBlock(list, visit, owner = null, slotId = null) {
-    for (const block of asArray(list)) {
-      visit(block, owner, slotId);
-      for (const [pin, socket] of Object.entries(block.inputs || {})) {
-        if (socket?.block) eachBlock([socket.block], visit, block, pin);
+  /* ---------------------------------------------------------------------- */
+  /* Block definitions generated from the node registry                     */
+  /* ---------------------------------------------------------------------- */
+
+  const colourOf = (item) => (HEX.test(String(item?.color || '')) ? String(item.color) : FALLBACK_COLOUR);
+  const textValue = (raw) => (raw === null || raw === undefined ? '' : typeof raw === 'object' ? JSON.stringify(raw) : String(raw));
+
+  function readTextField(field, raw) {
+    /* Some registry fields default to JSON objects; keep them objects so a
+       round trip through a text field does not stringify node config. */
+    if (typeof field.default === 'object' && field.default !== null && typeof raw === 'string') {
+      const text = raw.trim();
+      if (text.startsWith('{') || text.startsWith('[')) {
+        try {
+          return JSON.parse(text);
+        } catch {
+          return raw;
+        }
       }
-      for (const [slot, children] of Object.entries(block.slots || {})) eachBlock(children, visit, block, slot);
+    }
+    return raw;
+  }
+
+  function fieldValue(field, raw) {
+    if (field.type === 'number') return Number.isFinite(Number(raw)) ? Number(raw) : 0;
+    if (field.type === 'checkbox') return raw === true || raw === 'true' || raw === 'TRUE';
+    if (field.type === 'color' || field.type === 'colour') return HEX.test(String(raw)) ? String(raw) : FALLBACK_COLOUR;
+    return textValue(raw);
+  }
+
+  function fieldArg(field) {
+    const name = FIELD + field.key;
+    if (field.type === 'number') {
+      const arg = { type: 'field_number', name, value: fieldValue(field, field.default) };
+      if (Number.isFinite(Number(field.min))) arg.min = Number(field.min);
+      if (Number.isFinite(Number(field.max))) arg.max = Number(field.max);
+      return arg;
+    }
+    if (field.type === 'checkbox') return { type: 'field_checkbox', name, checked: fieldValue(field, field.default) };
+    if (field.type === 'color' || field.type === 'colour') return { type: 'field_colour', name, colour: fieldValue(field, field.default) };
+    if (field.type === 'select') {
+      const options = [];
+      const seen = new Set();
+      for (const option of asArray(field.options)) {
+        const value = option && typeof option === 'object' ? option.value : option;
+        const label = option && typeof option === 'object' ? (option.label ?? option.value) : option;
+        const key = String(value);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        options.push([String(label), key]);
+      }
+      if (options.length) return { type: 'field_dropdown', name, options };
+    }
+    return { type: 'field_input', name, text: textValue(field.default), spellcheck: false };
+  }
+
+  function definitionFor(item) {
+    const title = String(item.title || item.type);
+    const rows = [{ text: [title], args: [] }];
+    let row = rows[0];
+    const word = (text) => row.text.push(String(text));
+    const push = (arg) => {
+      if (row.text.length && row.args.length >= MAX_ROW_ARGS) {
+        row = { text: [], args: [] };
+        rows.push(row);
+      }
+      row.args.push(arg);
+      row.text.push(`%${row.args.length}`);
+    };
+
+    const fields = asArray(item.fields).filter((field) => !field.hidden);
+    for (const field of fields) {
+      if (field.label && field.label !== field.key) { word(' '); word(field.label); word(':'); word(' '); }
+      push(fieldArg(field));
+    }
+
+    const pinFields = new Set(fields.map((field) => field.key));
+    for (const pin of dataPins(item, 'inputs')) {
+      if (pinFields.has(pin.id)) continue;
+      word(' '); word(pin.label || pin.id); word(' ');
+      push({ type: 'input_value', name: VALUE + pin.id });
+    }
+
+    const layout = controlLayout(item, profile);
+    const slots = layout ? layout.slots : (isHat(item, profile) ? [{ id: 'next', label: '' }] : []);
+    /* Statement inputs start a new message row so Blockly indents the body
+       from the block's left arm instead of from the end of the title. */
+    for (const slot of slots) {
+      row = { text: [], args: [] };
+      rows.push(row);
+      if (slot.label && slot.label !== 'next') { word(slot.label); word(' '); }
+      push({ type: 'input_statement', name: SLOT + slot.id });
+    }
+
+    const json = { colour: colourOf(item), tooltip: String(item.description || title), inputsInline: true };
+    rows.forEach((entry, index) => {
+      json[`message${index}`] = entry.text.join('').replace(/\s+/g, ' ').trim() || ' ';
+      if (entry.args.length) json[`args${index}`] = entry.args;
+    });
+    if (isHat(item, profile)) {
+      json.nextStatement = null;
+      json.hat = 'cap';
+    } else if (isReporter(item)) {
+      json.output = null;
+    } else {
+      json.previousStatement = null;
+      json.nextStatement = null;
+    }
+    return json;
+  }
+
+  function applyDefaults(block, item) {
+    for (const field of asArray(item.fields)) {
+      if (field.hidden || field.default === undefined) continue;
+      const name = FIELD + field.key;
+      if (!block.getField(name)) continue;
+      try {
+        block.setFieldValue(fieldValue(field, field.default), name);
+      } catch {
+        /* a field type mismatch is not worth breaking the workspace over */
+      }
     }
   }
 
-  function nodeIdsIn(block) {
-    const ids = [];
-    walkBlocks([block], (item) => {
-      if (item?.id && !SYNTHETIC.test(item.id) && !item.ref) ids.push(item.id);
+  const defineBlocks = (json) => {
+    const define = Blockly.common?.defineBlocksWithJsonArray || Blockly.defineBlocksWithJsonArray;
+    define(json);
+  };
+
+  function markExtraState(type) {
+    const proto = Blockly.Blocks[type];
+    if (!proto) return;
+    proto.loadExtraState = function loadExtraState(state) {
+      this.__cascade = state && typeof state === 'object' ? state : {};
+    };
+  }
+
+  function ensureSpecialBlocks() {
+    if (Blockly.Blocks[LITERAL_TYPE]) return;
+    defineBlocks([
+      {
+        type: LITERAL_TYPE, message0: '%1',
+        args0: [{ type: 'field_input', name: 'VALUE', text: '', spellcheck: false }],
+        output: null, colour: '#8d99a6', tooltip: 'Value', inputsInline: true,
+      },
+      {
+        type: REF_TYPE, message0: '%1',
+        args0: [{ type: 'field_label_serializable', name: 'LABEL', text: 'value' }],
+        output: null, colour: '#7f8c99', tooltip: 'A value produced by a block in the exec chain.',
+      },
+      {
+        type: JUMP_TYPE, message0: '%1',
+        args0: [{ type: 'field_label_serializable', name: 'LABEL', text: 'continue' }],
+        previousStatement: null, nextStatement: null, colour: '#a6b0b9',
+        tooltip: 'This node is already reached higher up; edit the block there.',
+      },
+      {
+        type: UNKNOWN_TYPE, message0: 'Unknown %1',
+        args0: [{ type: 'field_label_serializable', name: 'LABEL', text: '' }],
+        output: null, colour: '#c05b5b', tooltip: 'This node type is not registered.',
+      },
+    ]);
+    for (const type of [LITERAL_TYPE, REF_TYPE, JUMP_TYPE, UNKNOWN_TYPE]) markExtraState(type);
+  }
+
+  function registerDefinition(item) {
+    const type = encodeType(item.type);
+    if (Blockly.Blocks[type]) return type;
+    const json = definitionFor(item);
+    defineBlocks([{ type, ...json }]);
+    const proto = Blockly.Blocks[type];
+    const init = proto.init;
+    proto.init = function cascadeInit() {
+      init.call(this);
+      if (json.hat) this.hat = json.hat;
+      applyDefaults(this, item);
+    };
+    markExtraState(type);
+    defByType.set(type, item);
+    return type;
+  }
+
+  function ensureDefinitions() {
+    ensureSpecialBlocks();
+    for (const item of defs()) {
+      if (!item?.type) continue;
+      registerDefinition(item);
+    }
+    const groups = paletteGroups(defs(), profile);
+    const signature = groups.map((group) => `${group.category}:${group.items.map((item) => item.type).join(',')}`).join('|');
+    if (workspace && signature !== toolboxSignature) {
+      toolboxSignature = signature;
+      workspace.updateToolbox(toolboxJson(groups));
+    } else if (!workspace) {
+      toolboxSignature = signature;
+    }
+    return groups;
+  }
+
+  function toolboxJson(groups) {
+    return {
+      kind: 'categoryToolbox',
+      contents: groups.map((group) => ({
+        kind: 'category',
+        name: String(group.category),
+        colour: colourOf(group.items[0]),
+        contents: group.items
+          .filter((item) => item?.type && Blockly.Blocks[encodeType(item.type)])
+          .map((item) => ({ kind: 'block', type: encodeType(item.type) })),
+      })).filter((category) => category.contents.length),
+    };
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Graph -> Blockly                                                       */
+  /* ---------------------------------------------------------------------- */
+
+  function stackState(list) {
+    let head = null;
+    let previous = null;
+    for (const model of asArray(list)) {
+      const state = modelState(model);
+      if (!state) continue;
+      if (previous) previous.next = { block: state };
+      else head = state;
+      previous = state;
+    }
+    return head;
+  }
+
+  function modelState(model) {
+    if (!model) return null;
+    const title = def(model.type)?.title || model.type || 'block';
+    const meta = {
+      nodeId: model.id, type: model.type, ref: model.ref || null,
+      outPin: model.outPin || null, shape: model.shape || 'statement',
+    };
+    if (model.shape === 'jump') {
+      return { type: JUMP_TYPE, fields: { LABEL: `↪ ${title}` }, extraState: meta };
+    }
+    if (model.ref) {
+      return { type: REF_TYPE, fields: { LABEL: model.outPin ? `${title} · ${model.outPin}` : title }, extraState: meta };
+    }
+    const item = def(model.type);
+    if (!item) {
+      return { type: UNKNOWN_TYPE, fields: { LABEL: String(model.type) }, extraState: meta };
+    }
+    const state = { type: encodeType(item.type), fields: {}, inputs: {}, extraState: meta };
+    for (const field of asArray(item.fields)) {
+      if (field.hidden) continue;
+      if (!model.fields || model.fields[field.key] === undefined) continue;
+      state.fields[FIELD + field.key] = fieldValue(field, model.fields[field.key]);
+    }
+    for (const [pin, socket] of Object.entries(model.inputs || {})) {
+      if (!socket) continue;
+      if (socket.kind === 'block' && socket.block) {
+        const child = modelState(socket.block);
+        if (child) state.inputs[VALUE + pin] = { block: child };
+      } else if (socket.kind === 'literal') {
+        state.inputs[VALUE + pin] = {
+          shadow: { type: LITERAL_TYPE, fields: { VALUE: String(socket.value ?? '') } },
+        };
+      }
+    }
+    for (const [slot, children] of Object.entries(model.slots || {})) {
+      const child = stackState(children);
+      if (child) state.inputs[SLOT + slot] = { block: child };
+    }
+    return state;
+  }
+
+  function rememberLayout() {
+    if (!workspace || !loadedScriptId) return;
+    for (const block of workspace.getTopBlocks(false)) {
+      const meta = block.__cascade;
+      if (!meta?.nodeId) continue;
+      const point = block.getRelativeToSurfaceXY();
+      layoutCache.set(`${loadedScriptId}|${meta.nodeId}`, { x: point.x, y: point.y });
+    }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Blockly -> graph                                                       */
+  /* ---------------------------------------------------------------------- */
+
+  function literalValue(block, pin) {
+    const raw = block.getField('VALUE')?.getValue();
+    if (pin?.type === 'number') return Number(raw) || 0;
+    if (pin?.type === 'boolean') return raw === 'true' || raw === 'TRUE' || raw === true;
+    return raw;
+  }
+
+  function modelFrom(block) {
+    const meta = block.__cascade || {};
+    const id = meta.nodeId || block.id;
+    const type = meta.type || String(block.type).replace(/^cascade_/, '');
+    if (block.type === JUMP_TYPE) {
+      return { id, type, shape: 'jump', ref: meta.ref || null, fields: {}, inputs: {}, slots: {}, outPin: null };
+    }
+    if (block.type === REF_TYPE) {
+      return { id, type, shape: 'reporter', ref: meta.ref || null, outPin: meta.outPin || null, fields: {}, inputs: {}, slots: {} };
+    }
+    if (block.type === UNKNOWN_TYPE) {
+      return { id, type, shape: 'reporter', fields: {}, inputs: {}, slots: {}, outPin: null, error: 'unknown' };
+    }
+    const item = defByType.get(block.type) || def(meta.type);
+    if (!item) return null;
+    const fields = {};
+    for (const field of asArray(item.fields)) {
+      if (field.hidden) continue;
+      const value = block.getField(FIELD + field.key);
+      if (!value) continue;
+      const raw = value.getValue();
+      if (field.type === 'number') fields[field.key] = Number(raw) || 0;
+      else if (field.type === 'checkbox') fields[field.key] = raw === true || raw === 'TRUE' || raw === 'true';
+      else fields[field.key] = readTextField(field, raw);
+    }
+    const pins = new Map(dataPins(item, 'inputs').map((pin) => [pin.id, pin]));
+    const inputs = {};
+    const slots = {};
+    for (const input of block.inputList || []) {
+      const name = input.name || '';
+      if (name.startsWith(VALUE)) {
+        const pin = name.slice(VALUE.length);
+        const target = input.connection?.targetBlock();
+        if (!target) continue;
+        if (target.type === LITERAL_TYPE) {
+          inputs[pin] = { kind: 'literal', value: literalValue(target, pins.get(pin)) };
+        } else {
+          const child = modelFrom(target);
+          if (child) inputs[pin] = { kind: 'block', block: child };
+        }
+      } else if (name.startsWith(SLOT)) {
+        slots[name.slice(SLOT.length)] = chainFrom(input.connection?.targetBlock());
+      }
+    }
+    return {
+      id, type: item.type, shape: blockShape(item, profile), ref: meta.ref || null,
+      outPin: meta.outPin || null, fields, inputs, slots,
+    };
+  }
+
+  function chainFrom(block) {
+    const list = [];
+    let current = block;
+    let guard = 0;
+    while (current && guard < 500) {
+      const model = modelFrom(current);
+      if (model) list.push(model);
+      current = current.getNextBlock();
+      guard += 1;
+    }
+    return list;
+  }
+
+  function collectStacks() {
+    return workspace.getTopBlocks(true).map((top) => chainFrom(top)).filter((list) => list.length);
+  }
+
+  function nodeIds(list) {
+    const ids = new Set();
+    walkBlocks(asArray(list), (block) => {
+      if (!block) return;
+      const id = block.ref || block.id;
+      if (id) ids.add(id);
     });
     return ids;
   }
 
   /* ---------------------------------------------------------------------- */
-  /* Rendering                                                              */
-  /* ---------------------------------------------------------------------- */
-
-  function renderToolbox() {
-    const groups = paletteGroups(defs(), profile);
-    if (activeCategory && !groups.some((group) => group.category === activeCategory)) activeCategory = null;
-    catsHost.innerHTML = groups.map((group) => {
-      const active = group.category === activeCategory;
-      const theme = themeFor({ category: group.category });
-      return `<button type="button" class="blk-cat-head ${active ? 'on' : ''}" data-blk="cat-toggle" data-cat="${esc(group.category)}" style="--blk:${theme.primary}">
-        <i class="blk-cat-swatch"></i><span>${esc(group.category)}</span>
-      </button>`;
-    }).join('');
-    renderFlyout(groups);
-  }
-
-  function renderFlyout(groups = paletteGroups(defs(), profile)) {
-    const group = groups.find((item) => item.category === activeCategory);
-    if (!group) { flyout.hidden = true; flyoutItems.innerHTML = ''; return; }
-    flyout.hidden = false;
-    flyoutItems.innerHTML = group.items.map((item) => {
-      const theme = themeFor(item);
-      return `<button type="button" class="blk-tool" data-tool="${esc(item.type)}" title="${esc(item.description || item.title)}"
-        style="--blk:${theme.primary};--blk-dark:${theme.dark}"><span>${esc(item.title)}</span></button>`;
-    }).join('') || '<div class="blk-tool-empty">No blocks here.</div>';
-  }
-
-  function renderBlock(block, owner, slotId) {
-    if (!block) return '';
-    if (block.shape === 'jump') {
-      return `<div class="blk-jump" data-block="${esc(block.id)}"><span>↪</span> ${esc(def(block.type)?.title || block.type)}</div>`;
-    }
-    const definition = def(block.type);
-    if (!definition) return `<div class="blk-unknown" data-block="${esc(block.id)}">Unknown block: ${esc(block.type)}</div>`;
-    const theme = themeFor(definition);
-    const isHat = block.shape === 'hat';
-    const isReporterBlock = block.shape === 'reporter';
-    const layout = controlLayout(definition, profile);
-    const slotDefs = layout?.slots || (Object.keys(block.slots || {}).length ? [{ id: 'next', label: '' }] : []);
-    const hasSlots = slotDefs.length > 0;
-    const title = block.ref ? `${definition.title} · ${block.outPin || ''}` : definition.title;
-    const selected = block.id === selectedId;
-    const classes = ['blk-block', isReporterBlock ? 'blk-reporter' : 'blk-statement', isHat ? 'blk-hat' : '', hasSlots ? 'blk-control' : '', selected ? 'blk-selected' : ''].filter(Boolean).join(' ');
-
-    const fields = asArray(definition.fields).filter((field) => !field.hidden).map((field) => renderField(block, field)).join('');
-    const inputPins = dataPins(definition, 'inputs').filter((pin) => !asArray(definition.fields).some((field) => field.key === pin.id));
-    const sockets = inputPins.map((pin) => {
-      const socket = block.inputs?.[pin.id];
-      return `<span class="blk-input"><span class="blk-label">${esc(pin.label || pin.id)}</span>
-        <span class="blk-socket ${socket?.block ? 'filled' : ''}" data-socket="${esc(block.id)}:${esc(pin.id)}" title="${esc(pin.type || 'any')}">
-          ${socket?.block ? renderBlock(socket.block, block, pin.id) : '<span class="blk-socket-empty"></span>'}
-        </span></span>`;
-    }).join('');
-
-    const topShape = isReporterBlock ? 'reporter' : isHat ? (hasSlots ? 'hat-control-top' : 'hat') : hasSlots ? 'control-top' : 'top';
-    const top = `<div class="blk-top blk-surface" data-shape="${topShape}" style="--blk:${theme.primary};--blk-dark:${theme.dark}">
-      <svg class="blk-shape" aria-hidden="true"></svg>
-      <div class="blk-row">
-        <span class="blk-title">${esc(title)}</span>
-        ${fields}${sockets}
-      </div>
-    </div>`;
-
-    if (!hasSlots) {
-      return `<div class="${classes}" data-block="${esc(block.id)}" style="--blk:${theme.primary};--blk-dark:${theme.dark}">${top}</div>`;
-    }
-
-    const slots = slotDefs.map((slot, index) => `
-      <div class="blk-slot">
-        ${index > 0 && slot.label ? `<div class="blk-slot-label" style="--blk:${theme.primary};--blk-dark:${theme.dark}"><span>${esc(slot.label)}</span></div>` : ''}
-        <div class="blk-slot-body">
-          <div class="blk-arm" style="--blk:${theme.primary};--blk-dark:${theme.dark}"></div>
-          <div class="blk-stack" data-list="slot:${esc(block.id)}:${esc(slot.id)}">
-            ${asArray(block.slots?.[slot.id]).map((child) => renderBlock(child, block, slot.id)).join('')}
-          </div>
-          <div class="blk-arm blk-arm-right" style="--blk:${theme.primary};--blk-dark:${theme.dark}"></div>
-        </div>
-      </div>`).join('');
-
-    return `<div class="${classes}" data-block="${esc(block.id)}" style="--blk:${theme.primary};--blk-dark:${theme.dark}">
-      ${top}
-      <div class="blk-slots">${slots}</div>
-      <div class="blk-bottom blk-surface" data-shape="bottom" style="--blk:${theme.primary};--blk-dark:${theme.dark}"><svg class="blk-shape" aria-hidden="true"></svg></div>
-    </div>`;
-  }
-
-  function renderField(block, field) {
-    const value = block.fields?.[field.key] ?? field.default ?? '';
-    const label = field.label && field.label !== field.key ? `<span class="blk-label">${esc(field.label)}</span>` : '';
-    if (field.type === 'checkbox') {
-      return `<label class="blk-field blk-check">${label}<input type="checkbox" data-field="${esc(block.id)}:${esc(field.key)}" ${value ? 'checked' : ''} ${readOnly ? 'disabled' : ''} /></label>`;
-    }
-    if (field.type === 'select') {
-      const options = asArray(field.options);
-      return `<label class="blk-field">${label}<select data-field="${esc(block.id)}:${esc(field.key)}" ${readOnly ? 'disabled' : ''}>
-        ${options.map((option) => {
-          const valueOf = typeof option === 'object' ? option.value : option;
-          const text = typeof option === 'object' ? option.label : option;
-          return `<option value="${esc(valueOf)}" ${String(valueOf) === String(value) ? 'selected' : ''}>${esc(text)}</option>`;
-        }).join('')}
-      </select></label>`;
-    }
-    if (field.type === 'color') {
-      return `<label class="blk-field blk-color">${label}<input type="color" value="${esc(/^#[0-9a-f]{6}$/i.test(String(value)) ? value : '#5b80a6')}" data-field="${esc(block.id)}:${esc(field.key)}" ${readOnly ? 'disabled' : ''} /></label>`;
-    }
-    const type = field.type === 'number' ? 'number' : 'text';
-    return `<label class="blk-field">${label}<input type="${type}" value="${esc(value)}" data-field="${esc(block.id)}:${esc(field.key)}"
-      placeholder="${esc(field.placeholder || '')}" ${readOnly ? 'disabled' : ''} /></label>`;
-  }
-
-  function paintSurface(surface) {
-    const svg = surface?.querySelector?.('.blk-shape');
-    if (!svg || !surface.offsetParent) return;
-    const w = Math.max(1, Math.round(surface.offsetWidth));
-    const h = Math.max(1, Math.round(surface.offsetHeight));
-    const d = pathFor(surface.dataset.shape, w, h);
-    svg.innerHTML = `<path class="blk-shadow" d="${d}" transform="translate(0 4)"></path><path class="blk-main" d="${d}"></path>`;
-  }
-
-  function paintPaths() {
-    if (!host.offsetParent) return;
-    host.querySelectorAll('.blk-surface[data-shape]').forEach(paintSurface);
-  }
-
-  function render() {
-    stacksHost.innerHTML = stacks.map((stack, index) => `<div class="blk-root-stack" data-list="root:${index}">
-      ${stack.map((block) => renderBlock(block, null, null)).join('')}
-    </div>`).join('');
-    stacksHost.style.zoom = String(zoom);
-    surfaceResize.disconnect();
-    host.querySelectorAll('.blk-surface[data-shape]').forEach((surface) => surfaceResize.observe(surface));
-    controlsEl.classList.toggle('at-top', canvas.scrollTop < 30);
-    const count = stacks.reduce((sum, stack) => sum + stack.length, 0);
-    const report = warnings.length ? ` · ${warnings.length} note${warnings.length === 1 ? '' : 's'}` : '';
-    status(`${count} block${count === 1 ? '' : 's'} in ${stacks.length} stack${stacks.length === 1 ? '' : 's'}${report}`);
-    if (warnings.length) statusEl.title = warnings.join('\n');
-    else statusEl.removeAttribute('title');
-    requestAnimationFrame(paintPaths);
-  }
-
-  /* ---------------------------------------------------------------------- */
-  /* Mutation + apply                                                       */
+  /* Apply                                                                  */
   /* ---------------------------------------------------------------------- */
 
   function applyNow() {
-    if (readOnly) return;
-    clearTimeout(applyTimer);
-    applyTimer = 0;
+    clearTimeout(timer);
+    timer = 0;
+    if (!pending || applying || readOnly || !workspace) {
+      pending = false;
+      pendingSnapshot = false;
+      return;
+    }
+    pending = false;
+    pendingSnapshot = false;
+    const next = collectStacks();
+    const nextIds = nodeIds(next);
+    const removed = [...lastIds].filter((id) => !nextIds.has(id));
+    lastIds = nextIds;
+    stacks = next;
     applying = true;
     try {
-      onApply({ stacks, removed: [...removed] });
+      onApply({ stacks: next, removed });
     } finally {
       applying = false;
     }
   }
 
-  function applySoon(delay = 220) {
-    if (readOnly) return;
-    clearTimeout(applyTimer);
-    applyTimer = setTimeout(applyNow, delay);
-  }
-
-  function changed({ structural = true } = {}) {
-    if (!structural) { applySoon(); return; }
-    onBeforeEdit();
-    removed = new Set([...removed].filter((id) => {
-      let used = false;
-      eachBlock(stacks, (block) => { if (block.id === id) used = true; });
-      return used;
-    }));
-    applyNow();
-    render();
-  }
-
-  function markRemoved(block) {
-    for (const id of nodeIdsIn(block)) removed.add(id);
-  }
-
-  function removeBlock(id) {
-    const spot = locate(id);
-    if (!spot) return null;
-    if (spot.socketPin) {
-      delete spot.owner.inputs[spot.socketPin];
-    } else {
-      spot.list.splice(spot.index, 1);
-    }
-    markRemoved(spot.block);
-    if (selectedId === id) selectedId = null;
-    return spot.block;
-  }
-
-  function insertBlock(list, index, block) {
-    list.splice(Math.max(0, Math.min(index, list.length)), 0, block);
-  }
-
-  function attachSocket(owner, pin, block) {
-    owner.inputs[pin] = { kind: 'block', block };
-    block.shape = 'reporter';
-  }
-
-  function addFromDefinition(type, { list = null, index = 0, socket = null } = {}) {
-    const definition = def(type);
-    if (!definition) return null;
-    const block = createBlock(definition, profile, newId());
-    if (isReporter(definition) && !socket) {
-      status('Value blocks go inside a value socket.');
-      return null;
-    }
-    onBeforeEdit();
-    if (socket) attachSocket(socket.owner, socket.pin, block);
-    else if (list) insertBlock(list, index, block);
-    else {
-      const hatStack = blockShape(definition, profile) === 'hat'
-        ? null
-        : stacks.find((stack) => stack.length && blockShape(def(stack[0].type), profile) === 'hat');
-      if (hatStack) {
-        const hat = hatStack[0];
-        hat.slots = hat.slots || {};
-        hat.slots.next = hat.slots.next || [];
-        hat.slots.next.push(block);
-      } else {
-        if (!stacks.length) stacks.push([]);
-        stacks[stacks.length - 1].push(block);
+  function onWorkspaceChange(event) {
+    if (applying || readOnly || destroyed) return;
+    if (!event || event.isUiEvent) return;
+    const type = event.type;
+    if (type !== 'create' && type !== 'delete' && type !== 'move' && type !== 'change') return;
+    if (type === 'create' && event.blockId) {
+      const block = workspace.getBlockById(event.blockId);
+      const item = block && !block.__cascade ? defByType.get(block.type) : null;
+      if (block && item) {
+        block.__cascade = {
+          nodeId: typeof options.newId === 'function' ? options.newId() : block.id,
+          type: item.type,
+          ref: null,
+          outPin: null,
+          shape: blockShape(item, profile),
+        };
       }
     }
-    selectedId = block.id;
-    changed({ structural: false });
-    render();
-    return block;
-  }
-
-  function duplicateBlock(id) {
-    const spot = locate(id);
-    if (!spot || readOnly) return;
-    const copy = cloneBlockDeep(spot.block, () => newId());
-    if (spot.socketPin) {
-      status('A socket holds one value block.');
-      return;
-    }
-    insertBlock(spot.list, spot.index + 1, copy);
-    selectedId = copy.id;
-    changed({ structural: false });
-  }
-
-  /* ---------------------------------------------------------------------- */
-  /* Drag and drop                                                          */
-  /* ---------------------------------------------------------------------- */
-
-  function listFromElement(element) {
-    const holder = element?.closest?.('[data-list]');
-    if (!holder) return null;
-    const key = holder.dataset.list;
-    if (key.startsWith('root:')) {
-      const index = Number(key.slice(5));
-      return stacks[index] ? { list: stacks[index], slot: null } : null;
-    }
-    if (key.startsWith('slot:')) {
-      const [, blockId, slotId] = key.split(':');
-      const spot = locate(blockId);
-      const owner = spot?.block || null;
-      if (!owner) return null;
-      owner.slots = owner.slots || {};
-      owner.slots[slotId] = owner.slots[slotId] || [];
-      return { list: owner.slots[slotId], slot: { block: owner, slotId } };
-    }
-    return null;
-  }
-
-  function dropIndex(list, clientY, draggedId) {
-    const nodes = [...canvas.querySelectorAll('[data-list]')]
-      .filter((holder) => holder.dataset.list === listKey(list))
-      .flatMap((holder) => [...holder.children].filter((child) => child.classList?.contains('blk-block')));
-    let index = 0;
-    for (const node of nodes) {
-      if (node.dataset.block === draggedId) continue;
-      const rect = node.getBoundingClientRect();
-      if (clientY > rect.top + rect.height / 2) index += 1;
-    }
-    return index;
-  }
-
-  function listKey(list) {
-    for (let index = 0; index < stacks.length; index += 1) if (stacks[index] === list) return `root:${index}`;
-    let key = null;
-    eachBlock(stacks, (block) => {
-      for (const [slotId, children] of Object.entries(block.slots || {})) if (children === list) key = `slot:${block.id}:${slotId}`;
-    });
-    return key;
-  }
-
-  function startDrag(event, block, mode) {
-    if (readOnly || event.button > 0) return;
-    drag = { block, mode, startX: event.clientX, startY: event.clientY, active: false, ghost: null, source: block ? locate(block.id) : null };
-    window.addEventListener('pointermove', onPointerMove);
-    window.addEventListener('pointerup', onPointerUp, { once: true });
-    window.addEventListener('pointercancel', cancelDrag, { once: true });
-  }
-
-  function onPointerMove(event) {
-    if (!drag) return;
-    if (!drag.active) {
-      if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < 5) return;
-      drag.active = true;
-      if (drag.mode === 'new') drag.block = createBlock(def(drag.type), profile, newId());
-      if (!drag.block) return;
-      const theme = themeFor(def(drag.block.type));
-      drag.ghost = document.createElement('div');
-      drag.ghost.className = 'blk-ghost';
-      drag.ghost.innerHTML = `<span class="blk-ghost-chip" style="--blk:${theme.primary};--blk-dark:${theme.dark}">${esc(def(drag.block.type)?.title || drag.block.type)}</span>`;
-      document.body.append(drag.ghost);
-      document.body.classList.add('blk-dragging');
-      const original = canvas.querySelector(`[data-block="${CSS.escape(drag.block.id)}"]`);
-      if (original) original.classList.add('blk-dragging-block');
-    }
-    drag.ghost.style.transform = `translate(${event.clientX + 14}px, ${event.clientY + 12}px)`;
-    highlightDropTarget(event.clientX, event.clientY);
-  }
-
-  function targetAt(x, y) {
-    const element = document.elementFromPoint(x, y);
-    if (!element) return null;
-    if (element.closest('[data-trash]')) return { kind: 'trash' };
-    const socket = element.closest('[data-socket]');
-    if (socket) {
-      const [blockId, pin] = socket.dataset.socket.split(':');
-      const spot = locate(blockId);
-      if (spot?.block) return { kind: 'socket', owner: spot.block, pin, element: socket };
-    }
-    const listHolder = element.closest('[data-list]');
-    if (listHolder) {
-      const found = listFromElement(listHolder);
-      if (found) return { kind: 'list', ...found, element: listHolder };
-    }
-    if (element.closest('.blk-canvas')) return { kind: 'root' };
-    return null;
-  }
-
-  function highlightDropTarget(x, y) {
-    canvas.querySelectorAll('.blk-drop').forEach((node) => node.classList.remove('blk-drop'));
-    const target = targetAt(x, y);
-    if (!target) return;
-    if (target.kind === 'trash') { trashEl.classList.add('hot'); return; }
-    trashEl.classList.remove('hot');
-    if (target.kind === 'socket') target.element.classList.add('blk-drop');
-    else if (target.kind === 'list') target.element.classList.add('blk-drop');
-    else if (target.kind === 'root') canvas.classList.add('blk-drop');
-  }
-
-  function finishDrag(x, y) {
-    const target = targetAt(x, y);
-    const block = drag?.block;
-    const mode = drag?.mode;
-    cancelGhost();
-    if (!target || !block) return false;
-    if (target.kind === 'trash') {
-      if (mode === 'move') { removeBlock(block.id); changed({ structural: true }); render(); }
-      return true;
-    }
-    if (target.kind === 'socket') {
-      if (!isReporter(def(block.type)) && block.shape !== 'reporter') {
-        status('Only value blocks fit in a socket.');
-        return false;
-      }
+    if (!pendingSnapshot) {
+      pendingSnapshot = true;
       onBeforeEdit();
-      if (mode === 'move') removeBlock(block.id);
-      attachSocket(target.owner, target.pin, block);
-      selectedId = block.id;
-      changed({ structural: false });
-      render();
-      return true;
     }
-    if (target.kind === 'list') {
-      if (isReporter(def(block.type))) { status('Value blocks must go into a socket.'); return false; }
-      onBeforeEdit();
-      if (mode === 'move') removeBlock(block.id);
-      const index = dropIndex(target.list, y, block.id);
-      insertBlock(target.list, index, block);
-      selectedId = block.id;
-      changed({ structural: false });
-      render();
-      return true;
-    }
-    if (target.kind === 'root') {
-      if (isReporter(def(block.type))) { status('Value blocks must go into a socket.'); return false; }
-      onBeforeEdit();
-      if (mode === 'move') removeBlock(block.id);
-      stacks.push([block]);
-      selectedId = block.id;
-      changed({ structural: false });
-      render();
-      return true;
-    }
-    return false;
+    pending = true;
+    clearTimeout(timer);
+    timer = setTimeout(applyNow, 180);
   }
 
-  function onPointerUp(event) {
-    window.removeEventListener('pointermove', onPointerMove);
-    if (!drag) return;
-    const wasActive = drag.active;
-    if (wasActive) {
-      const moved = finishDrag(event.clientX, event.clientY);
-      suppressClick = Date.now() + 300;
-      if (!moved && drag.mode === 'move') render();
-    }
-    const id = drag.block?.id;
-    drag = null;
-    document.body.classList.remove('blk-dragging');
-    trashEl.classList.remove('hot');
-    canvas.querySelectorAll('.blk-dragging-block').forEach((node) => node.classList.remove('blk-dragging-block'));
-    canvas.querySelectorAll('.blk-drop').forEach((node) => node.classList.remove('blk-drop'));
-    if (!wasActive && id) { selectedId = id; render(); }
-  }
-
-  function cancelGhost() {
-    drag?.ghost?.remove();
-    if (drag) drag.ghost = null;
-    trashEl.classList.remove('hot');
-    canvas.querySelectorAll('.blk-dragging-block').forEach((node) => node.classList.remove('blk-dragging-block'));
-    canvas.querySelectorAll('.blk-drop').forEach((node) => node.classList.remove('blk-drop'));
-    document.body.classList.remove('blk-dragging');
-  }
-
-  function cancelDrag() {
-    window.removeEventListener('pointermove', onPointerMove);
-    cancelGhost();
-    drag = null;
-  }
-
-  /* ---------------------------------------------------------------------- */
-  /* Events                                                                 */
-  /* ---------------------------------------------------------------------- */
-
-  let suppressClick = 0;
-
-  function setZoom(next) {
-    zoom = Math.max(0.4, Math.min(1.8, Math.round(next * 10) / 10));
-    stacksHost.style.zoom = String(zoom);
-    requestAnimationFrame(paintPaths);
-  }
-
-  host.addEventListener('pointerdown', (event) => {
-    const tool = event.target.closest('[data-tool]');
-    if (tool) {
+  function onKeyDown(event) {
+    if (!(event.ctrlKey || event.metaKey)) return;
+    const key = String(event.key || '').toLowerCase();
+    if (key === 'z') {
       event.preventDefault();
-      startDrag(event, null, 'new');
-      drag.type = tool.dataset.tool;
-      return;
-    }
-    if (event.target.closest('input, select, textarea, button, .blk-socket')) return;
-    const blockEl = event.target.closest('[data-block]');
-    if (blockEl) {
-      const block = locate(blockEl.dataset.block)?.block;
-      if (!block) return;
+      event.stopPropagation();
+      if (event.shiftKey) options.onRedo?.();
+      else options.onUndo?.();
+    } else if (key === 'y') {
       event.preventDefault();
-      startDrag(event, block, 'move');
-      return;
-    }
-    if (event.target.closest('.blk-canvas')) startPan(event);
-  });
-
-  function startPan(event) {
-    if (event.button > 0) return;
-    pan = { x: event.clientX, y: event.clientY, left: canvas.scrollLeft, top: canvas.scrollTop, moved: false };
-    canvas.classList.add('panning');
-    window.addEventListener('pointermove', onPanMove);
-    window.addEventListener('pointerup', endPan, { once: true });
-  }
-
-  function onPanMove(event) {
-    if (!pan) return;
-    const dx = event.clientX - pan.x;
-    const dy = event.clientY - pan.y;
-    if (!pan.moved && Math.hypot(dx, dy) < 4) return;
-    pan.moved = true;
-    canvas.scrollLeft = pan.left - dx;
-    canvas.scrollTop = pan.top - dy;
-  }
-
-  function endPan() {
-    if (!pan) return;
-    const moved = pan.moved;
-    pan = null;
-    canvas.classList.remove('panning');
-    window.removeEventListener('pointermove', onPanMove);
-    if (moved) suppressClick = Date.now() + 200;
-  }
-
-  host.addEventListener('click', (event) => {
-    if (Date.now() < suppressClick) { event.preventDefault(); return; }
-    const category = event.target.closest('[data-blk="cat-toggle"]');
-    if (category) {
-      activeCategory = activeCategory === category.dataset.cat ? null : category.dataset.cat;
-      renderToolbox();
-      return;
-    }
-    if (event.target.closest('[data-blk="zoom-in"]')) { setZoom(zoom + 0.1); return; }
-    if (event.target.closest('[data-blk="zoom-out"]')) { setZoom(zoom - 0.1); return; }
-    if (event.target.closest('[data-blk="zoom-reset"]')) {
-      setZoom(1);
-      canvas.scrollTo({ top: 0, left: 0, behavior: 'smooth' });
-      return;
-    }
-    const tool = event.target.closest('[data-tool]');
-    if (tool) {
-      const spot = selectedId ? locate(selectedId) : null;
-      if (def(tool.dataset.tool) && isReporter(def(tool.dataset.tool))) {
-        status('Drag a value block into a socket to use it.');
-      } else if (spot?.list) {
-        addFromDefinition(tool.dataset.tool, { list: spot.list, index: spot.index + 1 });
-      } else {
-        addFromDefinition(tool.dataset.tool);
-      }
-      return;
-    }
-    const blockEl = event.target.closest('[data-block]');
-    if (blockEl) {
-      selectedId = blockEl.dataset.block;
-      render();
-      return;
-    }
-    if (event.target.closest('.blk-canvas')) {
-      selectedId = null;
-      if (activeCategory) { activeCategory = null; renderToolbox(); }
-      render();
-    }
-  });
-
-  host.addEventListener('input', (event) => {
-    const input = event.target.closest('[data-field]');
-    if (!input) return;
-    const [blockId, key] = input.dataset.field.split(':');
-    const block = locate(blockId)?.block;
-    const field = asArray(def(block?.type)?.fields).find((item) => item.key === key);
-    if (!block || !field) return;
-    let value = input.type === 'checkbox' ? input.checked : input.value;
-    if (field.type === 'number') value = Number(value);
-    block.fields[key] = value;
-    changed({ structural: false });
-  });
-
-  host.addEventListener('change', (event) => {
-    if (event.target.closest('[data-field]')) applySoon(0);
-  });
-
-  host.addEventListener('keydown', (event) => {
-    if (event.target.matches('input, select, textarea, button')) return;
-    if (event.key === 'Escape' && activeCategory) {
-      activeCategory = null;
-      renderToolbox();
-      return;
-    }
-    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z') {
-      event.preventDefault();
-      if (event.shiftKey) options.onRedo?.(); else options.onUndo?.();
-      return;
-    }
-    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'y') {
-      event.preventDefault();
+      event.stopPropagation();
       options.onRedo?.();
-      return;
     }
-    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'd' && selectedId) {
-      event.preventDefault();
-      duplicateBlock(selectedId);
-      return;
-    }
-    if ((event.key === 'Delete' || event.key === 'Backspace') && selectedId) {
-      event.preventDefault();
-      if (removeBlock(selectedId)) changed({ structural: true });
-    }
-  });
+  }
 
-  canvas.addEventListener('scroll', () => controlsEl.classList.toggle('at-top', canvas.scrollTop < 30), { passive: true });
+  /* ---------------------------------------------------------------------- */
+  /* Workspace                                                              */
+  /* ---------------------------------------------------------------------- */
 
-  const resize = new ResizeObserver(() => requestAnimationFrame(paintPaths));
-  resize.observe(canvas);
-  resize.observe(stacksHost);
-  const surfaceResize = new ResizeObserver((entries) => {
-    for (const entry of entries) paintSurface(entry.target);
-  });
-  if (document.fonts?.ready) document.fonts.ready.then(() => paintPaths());
+  function start() {
+    host.classList.add('blk-host');
+    host.innerHTML = '';
+    const groups = ensureDefinitions();
+    workspace = Blockly.inject(host, {
+      toolbox: toolboxJson(groups),
+      renderer: 'geras',
+      media: '/public/vendor/blockly/media/',
+      trashcan: true,
+      sounds: false,
+      readOnly,
+      grid: { spacing: 24, length: 1, colour: '#dcdcdc', snap: false },
+      move: { scrollbars: { horizontal: true, vertical: true }, drag: true, wheel: true },
+      zoom: { controls: true, wheel: true, startScale: 0.9, maxScale: 2.5, minScale: 0.3, scaleSpeed: 1.15, pinch: true },
+    });
+    workspace.addChangeListener(onWorkspaceChange);
+    host.addEventListener('keydown', onKeyDown, true);
+    for (const name of ['undo', 'redo']) {
+      try {
+        Blockly.ShortcutRegistry.registry.unregister(name);
+      } catch {
+        /* the shortcut was already removed */
+      }
+    }
+    resizeObserver = new ResizeObserver(() => {
+      if (workspace) Blockly.svgResize(workspace);
+    });
+    resizeObserver.observe(host);
+    if (document.fonts?.ready) document.fonts.ready.then(() => { if (workspace) Blockly.svgResize(workspace); });
+  }
+
+  function scriptSignature(script) {
+    const graph = script?.graph || {};
+    return `${script?.id || ''}:${asArray(graph.nodes).length}:${asArray(graph.edges).length}:${JSON.stringify(graph).length}`;
+  }
+
+  function load(script, { force = false } = {}) {
+    if (!workspace || destroyed) return;
+    const signature = scriptSignature(script);
+    if (!force && signature === loadedSignature && stacks.length) return;
+    loadedSignature = signature;
+    defCache.clear();
+    ensureDefinitions();
+    rememberLayout();
+
+    const program = blocksFromGraph(script, { getDef: def, profile });
+    stacks = program.stacks;
+    warnings = program.warnings;
+    clearTimeout(timer);
+    timer = 0;
+    pending = false;
+    pendingSnapshot = false;
+
+    const scriptId = script?.id || '';
+    applying = true;
+    Blockly.Events.disable();
+    try {
+      const blocks = [];
+      let restored = 0;
+      for (const stack of program.stacks) {
+        const head = stackState(stack);
+        if (!head) continue;
+        const spot = layoutCache.get(`${scriptId}|${stack[0]?.id || ''}`);
+        if (spot) {
+          head.x = spot.x;
+          head.y = spot.y;
+          restored += 1;
+        }
+        blocks.push(head);
+      }
+      workspace.clear();
+      Blockly.serialization.workspaces.load({ blocks: { blocks } }, workspace);
+      if (!restored) workspace.cleanUp();
+      workspace.clearUndo();
+      workspace.scroll(0, 0);
+    } finally {
+      Blockly.Events.enable();
+      applying = false;
+    }
+    loadedScriptId = scriptId;
+    lastIds = nodeIds(stacks);
+  }
+
+  function commit() {
+    if (pending) applyNow();
+  }
+
+  function render() {
+    if (workspace) Blockly.svgResize(workspace);
+  }
 
   function destroy() {
-    clearTimeout(applyTimer);
-    cancelDrag();
-    resize.disconnect();
-    surfaceResize.disconnect();
+    destroyed = true;
+    clearTimeout(timer);
+    resizeObserver?.disconnect();
+    host.removeEventListener('keydown', onKeyDown, true);
+    try {
+      workspace?.dispose();
+    } catch {
+      /* disposal is best-effort during page teardown */
+    }
+    workspace = null;
     host.innerHTML = '';
     host.classList.remove('blk-host');
   }
 
-  function load(script, { force = false } = {}) {
-    const nextSignature = `${script?.id || ''}:${JSON.stringify(script?.graph || {}).length}:${script?.graph?.nodes?.length || 0}:${script?.graph?.edges?.length || 0}`;
-    if (!force && nextSignature === signature && stacks.length) return;
-    signature = nextSignature;
-    const program = blocksFromGraph(script, { getDef: def, profile });
-    stacks = program.stacks;
-    warnings = program.warnings;
-    removed = new Set();
-    selectedId = null;
-    renderToolbox();
-    render();
-  }
-
-  function program() {
-    return { stacks, removed: [...removed] };
-  }
-
-  function commit() {
-    if (applyTimer) applyNow();
-  }
+  start();
 
   return {
-    load, program, commit, destroy, render,
+    load, commit, destroy, render,
+    program: () => ({ stacks: collectStacks(), removed: [] }),
     get stacks() { return stacks; },
     get warnings() { return warnings; },
     get busy() { return applying; },
