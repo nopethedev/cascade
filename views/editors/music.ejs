@@ -1,0 +1,245 @@
+<%- include('../partials/head', { title: file.filename, appMode: true, app: kind.id, shellClass: 'shell shell-music' }) %>
+<link rel="stylesheet" href="/public/music/music.css" />
+<%- include('../partials/editor-bar', { file, kind }) %>
+
+<div class="ms-app" id="ms-app">
+  <header class="ms-menubar">
+    <div class="ms-brand"><mark>M</mark><span>CASCADE</span><b>MUSIC</b></div>
+
+    <details class="ms-menu">
+      <summary>File</summary>
+      <div class="ms-menu-pop">
+        <div class="ms-menu-title">Project</div>
+        <button type="button" data-cmd="save"><i data-lucide="save"></i>Save now<kbd>Ctrl+S</kbd></button>
+        <button type="button" data-cmd="settings"><i data-lucide="settings-2"></i>Project settings…</button>
+        <div class="ms-menu-sep"></div>
+        <div class="ms-menu-title">Audio</div>
+        <button type="button" data-cmd="export"><i data-lucide="download"></i>Export audio…<kbd>Ctrl+E</kbd></button>
+        <button type="button" data-cmd="import-midi"><i data-lucide="file-input"></i>Import MIDI…</button>
+        <button type="button" data-cmd="export-midi"><i data-lucide="file-output"></i>Export MIDI</button>
+        <div class="ms-menu-sep"></div>
+        <div class="ms-menu-title">Send to</div>
+        <button type="button" data-cmd="to-motion"><i data-lucide="film"></i>Motion video project</button>
+        <button type="button" data-cmd="to-game"><i data-lucide="gamepad-2"></i>Game Studio project</button>
+        <div class="ms-menu-sep"></div>
+        <a href="/create?kind=music"><i data-lucide="plus"></i>New music project…</a>
+        <a href="/docs/music" target="_blank" rel="noopener"><i data-lucide="book-open"></i>Music Studio docs</a>
+      </div>
+    </details>
+
+    <details class="ms-menu">
+      <summary>Edit</summary>
+      <div class="ms-menu-pop">
+        <button type="button" data-cmd="undo"><i data-lucide="undo-2"></i>Undo<kbd>Ctrl+Z</kbd></button>
+        <button type="button" data-cmd="redo"><i data-lucide="redo-2"></i>Redo<kbd>Ctrl+Shift+Z</kbd></button>
+        <div class="ms-menu-sep"></div>
+        <button type="button" data-cmd="duplicate"><i data-lucide="copy"></i>Duplicate<kbd>Ctrl+D</kbd></button>
+        <button type="button" data-cmd="delete"><i data-lucide="trash-2"></i>Delete<kbd>Del</kbd></button>
+        <button type="button" data-cmd="quantize"><i data-lucide="magnet"></i>Quantize notes<kbd>Q</kbd></button>
+        <div class="ms-menu-sep"></div>
+        <button type="button" data-cmd="select-all"><i data-lucide="box-select"></i>Select all notes<kbd>Ctrl+A</kbd></button>
+      </div>
+    </details>
+
+    <details class="ms-menu">
+      <summary>Add</summary>
+      <div class="ms-menu-pop">
+        <button type="button" data-cmd="add-track"><i data-lucide="plus"></i>Instrument track</button>
+        <button type="button" data-cmd="add-audio-track"><i data-lucide="audio-lines"></i>Audio track</button>
+        <button type="button" data-cmd="add-pattern"><i data-lucide="layout-grid"></i>Pattern for selected track</button>
+        <button type="button" data-cmd="duplicate-pattern"><i data-lucide="copy"></i>Duplicate pattern</button>
+        <button type="button" data-cmd="add-drum-pattern"><i data-lucide="drum"></i>Drum pattern</button>
+        <div class="ms-menu-sep"></div>
+        <button type="button" data-cmd="add-chords"><i data-lucide="music-2"></i>Generate chord track</button>
+        <button type="button" data-cmd="add-melody"><i data-lucide="audio-waveform"></i>Generate melody</button>
+      </div>
+    </details>
+
+    <details class="ms-menu">
+      <summary>View</summary>
+      <div class="ms-menu-pop">
+        <button type="button" data-cmd="zoom-in"><i data-lucide="zoom-in"></i>Zoom in<kbd>+</kbd></button>
+        <button type="button" data-cmd="zoom-out"><i data-lucide="zoom-out"></i>Zoom out<kbd>-</kbd></button>
+        <button type="button" data-cmd="tab-piano"><i data-lucide="piano"></i>Piano roll</button>
+        <button type="button" data-cmd="tab-steps"><i data-lucide="grid-3x3"></i>Step sequencer</button>
+        <button type="button" data-cmd="tab-mixer"><i data-lucide="sliders-horizontal"></i>Mixer</button>
+        <button type="button" data-cmd="tab-effects"><i data-lucide="sparkles"></i>Effects</button>
+        <div class="ms-menu-sep"></div>
+        <button type="button" data-cmd="shortcuts"><i data-lucide="keyboard"></i>Keyboard shortcuts</button>
+      </div>
+    </details>
+
+    <div class="ms-transport">
+      <button class="ms-tbtn" type="button" data-t="rewind" title="Return to start (Home)"><i data-lucide="skip-back"></i></button>
+      <button class="ms-tbtn is-play" type="button" data-t="play" id="ms-play" title="Play / pause (Space)"><i data-lucide="play"></i></button>
+      <button class="ms-tbtn" type="button" data-t="stop" title="Stop"><i data-lucide="square"></i></button>
+      <button class="ms-tbtn is-rec" type="button" data-t="record" title="Record audio from microphone"><i data-lucide="circle"></i></button>
+      <span class="ms-tsep"></span>
+      <button class="ms-tbtn" type="button" data-t="loop" title="Loop (L)"><i data-lucide="repeat-2"></i></button>
+      <button class="ms-tbtn" type="button" data-t="metro" title="Metronome"><i data-lucide="bell-ring"></i></button>
+      <span class="ms-tsep"></span>
+      <label class="ms-bpm"><b>BPM</b><input id="ms-bpm" type="number" min="20" max="999" step="0.1" value="120" aria-label="Tempo" /><select id="ms-timesig" aria-label="Time signature"></select></label>
+      <span class="ms-pos" id="ms-pos">1.1.1</span>
+      <span class="ms-mastermeter" id="ms-mastermeter" title="Master level"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
+      <span class="ms-clip-light" id="ms-cliplight" title="Clip indicator"></span>
+      <span class="ms-tsep"></span>
+      <button class="ms-tbtn" type="button" data-t="sync" id="ms-sync" title="Follow a collaborator's transport"><i data-lucide="users"></i></button>
+    </div>
+
+    <span class="ms-spacer"></span>
+    <span class="ms-status" id="ms-status">Ready</span>
+  </header>
+
+  <div class="ms-body" id="ms-body">
+    <aside class="ms-panel ms-browser" id="ms-browser">
+      <div class="ms-btabs" id="ms-btabs">
+        <button type="button" data-btab="instruments" class="is-on">Instruments</button>
+        <button type="button" data-btab="samples">Samples</button>
+        <button type="button" data-btab="files">Files</button>
+      </div>
+      <div class="ms-bsearch"><input id="ms-bsearch" type="search" placeholder="Search presets and samples…" aria-label="Search presets and samples" /></div>
+      <div class="ms-browser-list" id="ms-browser-list"></div>
+      <div class="ms-drop" id="ms-drop">Drop audio files here, or use <b>Files → Import</b>, to add samples.</div>
+      <input type="file" id="ms-sample-input" accept="audio/*,.wav,.mp3,.ogg,.flac,.aac,.m4a,.aif,.aiff,.opus,.webm" hidden />
+      <input type="file" id="ms-midi-input" accept=".mid,.midi,audio/midi" hidden />
+    </aside>
+
+    <div class="ms-splitter" data-split="left"></div>
+
+    <main class="ms-main">
+      <section class="ms-panel ms-playlist" id="ms-playlist">
+        <div class="ms-panel-head">
+          <span class="ms-panel-title">Playlist</span>
+          <div class="ms-panel-tools" id="ms-playlist-tools">
+            <button class="ms-tinybtn" type="button" data-cmd="add-track" title="Add instrument track"><i data-lucide="plus"></i>Track</button>
+            <button class="ms-tinybtn" type="button" data-cmd="split-clip" title="Split selected clip at playhead"><i data-lucide="scissors"></i>Split</button>
+            <button class="ms-tinybtn" type="button" data-cmd="duplicate" title="Duplicate selection"><i data-lucide="copy"></i></button>
+            <button class="ms-tinybtn" type="button" data-cmd="zoom-out" title="Zoom out"><i data-lucide="zoom-out"></i></button>
+            <button class="ms-tinybtn" type="button" data-cmd="zoom-in" title="Zoom in"><i data-lucide="zoom-in"></i></button>
+          </div>
+        </div>
+        <div class="ms-playlist-body">
+          <div class="ms-track-heads" id="ms-track-heads"></div>
+          <div class="ms-lanes-scroll" id="ms-lanes-scroll"><canvas id="ms-lane-canvas"></canvas></div>
+        </div>
+      </section>
+
+      <div class="ms-hsplitter" data-split="bottom"></div>
+
+      <section class="ms-panel ms-lower">
+        <nav class="ms-tabs" id="ms-tabs"></nav>
+        <div class="ms-tabbody" id="ms-tabbody"></div>
+      </section>
+    </main>
+
+    <div class="ms-splitter" data-split="right"></div>
+
+    <aside class="ms-panel ms-inspector" id="ms-inspector">
+      <div class="ms-inspector-head"><span class="ms-panel-title">Inspector</span></div>
+      <div class="ms-inspector-body" id="ms-inspector-body"></div>
+    </aside>
+  </div>
+
+  <footer class="ms-statusbar">
+    <span id="ms-status-pos">1.1.1</span>
+    <span><b id="ms-status-tempo">120</b> BPM</span>
+    <span><b id="ms-status-sig">4/4</b></span>
+    <span id="ms-status-tracks">0 tracks</span>
+    <span id="ms-status-voices">0 voices</span>
+    <span class="spacer"></span>
+    <span id="ms-status-hint">Space to play · Ctrl+Z undo · drag clips to arrange</span>
+    <span id="ms-status-latency"></span>
+  </footer>
+</div>
+
+<dialog class="ms-dialog" id="ms-export-dialog">
+  <form method="dialog" class="ms-export-form" id="ms-export-form">
+    <div class="ms-dialog-head">
+      <h3>Export audio</h3>
+      <button class="ms-tinybtn" type="button" data-export-close>Close</button>
+    </div>
+    <div class="ms-dialog-body">
+      <div class="ms-form-grid">
+        <label>Format
+          <select id="ms-export-format">
+            <option value="wav">WAV</option>
+            <option value="mp3">MP3</option>
+            <option value="flac">FLAC</option>
+            <option value="aac">AAC (M4A)</option>
+            <option value="ogg">OGG Vorbis</option>
+          </select>
+        </label>
+        <label>Sample rate
+          <select id="ms-export-rate">
+            <option value="44100">44.1 kHz</option>
+            <option value="48000" selected>48 kHz</option>
+            <option value="88200">88.2 kHz</option>
+            <option value="96000">96 kHz</option>
+          </select>
+        </label>
+        <label>Bit depth
+          <select id="ms-export-depth">
+            <option value="16" selected>16-bit</option>
+            <option value="24">24-bit</option>
+            <option value="32">32-bit float</option>
+          </select>
+        </label>
+        <label>Bitrate (lossy)
+          <select id="ms-export-bitrate">
+            <option value="128">128 kbps</option>
+            <option value="192">192 kbps</option>
+            <option value="256" selected>256 kbps</option>
+            <option value="320">320 kbps</option>
+          </select>
+        </label>
+      </div>
+      <div class="ms-form-grid" style="margin-top:8px">
+        <label>File name
+          <input id="ms-export-name" type="text" maxlength="100" value="<%= file.filename.replace(/\.[^.]+$/, '') %>" />
+        </label>
+        <div style="display:grid;gap:6px;align-content:end">
+          <label class="check"><input type="checkbox" id="ms-export-stems" /> Export individual stems (ZIP)</label>
+          <label class="check"><input type="checkbox" id="ms-export-loop" /> Render loop range only</label>
+        </div>
+      </div>
+      <p class="ms-hint" id="ms-export-hint">Rendered offline with the same instruments, automation and effects as playback, then saved to Cascade Files.</p>
+      <div class="ms-progress" style="margin-top:10px"><i id="ms-export-progress"></i></div>
+      <div class="ms-result" id="ms-export-result"></div>
+    </div>
+    <div class="ms-dialog-foot">
+      <button class="ms-tinybtn" type="button" data-export-close>Cancel</button>
+      <button class="ms-tinybtn is-on" type="button" id="ms-export-start"><i data-lucide="download"></i>Render &amp; save</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog class="ms-dialog" id="ms-shortcuts-dialog">
+  <div class="ms-dialog-head"><h3>Keyboard shortcuts</h3><button class="ms-tinybtn" type="button" data-shortcuts-close>Close</button></div>
+  <div class="ms-dialog-body ms-shortcuts">
+    <span>Play / pause <kbd>Space</kbd></span>
+    <span>Record <kbd>R</kbd></span>
+    <span>Loop toggle <kbd>L</kbd></span>
+    <span>Metronome <kbd>K</kbd></span>
+    <span>Undo <kbd>Ctrl+Z</kbd></span>
+    <span>Redo <kbd>Ctrl+Shift+Z</kbd></span>
+    <span>Save <kbd>Ctrl+S</kbd></span>
+    <span>Duplicate <kbd>Ctrl+D</kbd></span>
+    <span>Delete <kbd>Del</kbd></span>
+    <span>Quantize <kbd>Q</kbd></span>
+    <span>Zoom <kbd>+ / −</kbd></span>
+    <span>Tab views <kbd>1–5</kbd></span>
+    <span>Piano roll draw <kbd>D</kbd></span>
+    <span>Piano roll select <kbd>S</kbd></span>
+    <span>Piano roll erase <kbd>E</kbd></span>
+    <span>Reference pitch <kbd>A4=440</kbd></span>
+  </div>
+</dialog>
+
+<div id="ms-context"></div>
+<script>
+  window.__DOC__ = <%- JSON.stringify({ id: file.id, version: file.version, isPublic: !!file.isPublic, filename: file.filename, content }).replace(/</g, '\\u003c') %>;
+  window.__MUSIC_META__ = <%- JSON.stringify({ shareToken: typeof shareToken !== 'undefined' ? shareToken : null, canEdit: typeof canEdit !== 'undefined' ? canEdit : true }).replace(/</g, '\\u003c') %>;
+</script>
+<script src="/public/editors/common.js"></script>
+<script type="module" src="/public/music/editor.js"></script>
+<%- include('../partials/foot', { appMode: true }) %>

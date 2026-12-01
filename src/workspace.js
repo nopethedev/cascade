@@ -38,7 +38,7 @@ import { recordEvent } from './analytics.js';
 import { computeSheet } from './formula.js';
 import { allowFormSubmission } from './formRateLimit.js';
 import { buildPdfTemplate } from './pdfTemplates.js';
-import { readFileWithFallback } from './storage.js';
+import { readFileWithFallback, localPath } from './storage.js';
 import { docToDocx, sheetToXlsx, deckToPptx, inlineImageSource } from './office.js';
 import { pptxToDeck } from './pptx-import.js';
 import { photoToSvg } from './photo.js';
@@ -48,6 +48,8 @@ import { compileFlow, singleFileExport, modularExport } from './flow/compiler.js
 import { redactFlowSecrets, scanFlowSecrets } from '../public/flow/secrets.mjs';
 import { validateGameProject, compileGameProject } from '../public/game/compiler.js';
 import { buildGameHtml, buildGameZip } from './game/export.js';
+import { renderMusicProject } from './music/render.js';
+import { encodeWav } from '../public/music/dsp.mjs';
 
 const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 const MAX_CONTENT = 12 * 1024 * 1024; // editor JSON per document (PDFs are base64)
@@ -100,6 +102,15 @@ function parseContent(file) {
 
 // Capability/public asset URLs must be scoped to images actually referenced by
 // that document. Knowing an unrelated owner's image id is not authorization.
+function contentReferencesAsset(content, id) {
+  try {
+    const parsed = typeof content === 'string' ? JSON.parse(content || '{}') : content;
+    return (parsed.assets || []).some((asset) => asset && asset.id === id);
+  } catch {
+    return false;
+  }
+}
+
 function contentReferencesImage(content, id) {
   const raw = String(content || '');
   const assetId = String(id || '');
@@ -878,6 +889,39 @@ export function createWorkspaceRouter() {
     res.send(buffer);
   }));
 
+  // Samples are project data, not public blobs. A share guest may stream only
+  // the assets referenced by the music project behind this capability link.
+  r.get('/s/:token/audio/:assetId', wrap(async (req, res) => {
+    const hit = await accessByShareToken(req.params.token);
+    if (!hit || hit.file.kind !== 'music' || !contentReferencesAsset(hit.file.content, req.params.assetId)) {
+      return res.status(404).send('not found');
+    }
+    const content = parseContent(hit.file);
+    const asset = (content.assets || []).find((item) => item.id === req.params.assetId);
+    if (!asset) return res.status(404).send('not found');
+    if (asset.libraryId) {
+      const { libraryItem } = await import('./music/library.js');
+      const item = libraryItem(asset.libraryId);
+      if (!item) return res.status(404).send('not found');
+      res.setHeader('Content-Type', 'audio/wav');
+      return fs.createReadStream(item.file).pipe(res);
+    }
+    if (!asset.fileId) return res.status(404).send('not found');
+    const audio = await FileRecord.findByPk(asset.fileId);
+    if (!audio) return res.status(404).send('not found');
+    const local = localPath(audio.id);
+    if (local && fs.existsSync(local)) {
+      res.setHeader('Content-Type', audio.mime || 'audio/wav');
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      return fs.createReadStream(local).pipe(res);
+    }
+    const { buffer } = await readFileWithFallback(audio);
+    res.setHeader('Content-Type', audio.mime || 'audio/wav');
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    return res.send(buffer);
+  }));
+
   r.get('/api/workspace/docs/:id/comments', requireLogin, wrap(async (req, res) => {
     const file = await loadDoc(req.params.id, req.user, 'viewer');
     if (!file) return res.status(404).json({ error: 'not found' });
@@ -1246,6 +1290,14 @@ export function createWorkspaceRouter() {
       const safe = (active?.name || 'file.txt').replace(/[^\w.-]+/g, '-');
       return { body: active?.text || '', type: 'text/plain; charset=utf-8', filename: safe };
     }
+    if (file.kind === 'music') {
+      const rendered = await renderMusicProject(content, { sampleRate: 48000 });
+      return {
+        body: Buffer.from(encodeWav(rendered.channels, rendered.sampleRate, 16)),
+        type: 'audio/wav',
+        filename: `${base}.wav`,
+      };
+    }
     if (file.kind === 'flow') {
       const result = singleFileExport(content);
       if (!result.ok) {
@@ -1298,6 +1350,18 @@ export function createWorkspaceRouter() {
   }));
 
   r.get('/download/:id', requireLogin, wrap(async (req, res) => {
+    // Rendered audio, exports and other stored blobs are ordinary files, not
+    // workspace documents. Offer them from the same download URL so export
+    // results have one consistent link.
+    const accessible = await loadAccessibleFile(req.params.id, req.user, 'viewer');
+    if (accessible?.file?.kind === 'file' && accessible.role) {
+      const stored = accessible.file;
+      const { buffer } = await readFileWithFallback(stored);
+      res.setHeader('Content-Type', stored.mime || 'application/octet-stream');
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(stored.filename)}"`);
+      return res.send(buffer);
+    }
     const file = await loadDoc(req.params.id, req.user, 'viewer');
     if (!file) return res.status(404).send('not found');
     const out = await exportPayload(file);

@@ -20,6 +20,7 @@ export function connect(options) {
     onPresence = () => {},
     onSaved = () => {},
     onError = () => {},
+    onCustom = () => {},
   } = options;
 
   const doc = new Y.Doc();
@@ -199,6 +200,8 @@ export function connect(options) {
       } else if (message.type === 'saved') {
         onSaved(message);
         onStatus({ state: 'live', canWrite, participants });
+      } else if (message.type === 'custom') {
+        onCustom(message.payload, message.from);
       } else if (message.type === 'error') {
         onError(message.error || 'Collaboration error');
       }
@@ -258,6 +261,15 @@ export function connect(options) {
   return {
     publish,
     sendPresence: () => sendPresence(true),
+    sendCustom(payload) {
+      if (!connected || !socket || socket.readyState !== WebSocket.OPEN) return false;
+      try {
+        socket.send(JSON.stringify({ type: 'custom', payload }));
+        return true;
+      } catch {
+        return false;
+      }
+    },
     disconnect: shoutdown,
     get participants() { return participants; },
     get connected() { return connected && ready; },

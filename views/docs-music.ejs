@@ -1,0 +1,88 @@
+<%- include('partials/head', { title: 'Music Studio' }) %>
+<main class="shell shell-wide">
+  <a class="back" href="/docs">← Documentation</a>
+  <div class="page-head">
+    <div>
+      <span class="eyebrow">Cascade Music Studio</span>
+      <h1 class="page-title">A browser DAW that renders what it plays.</h1>
+      <p class="lede">Music Studio is a multitrack DAW inside Cascade: pattern arrangement, piano roll, channel rack, step sequencer, mixer, instruments, samples and a real offline renderer. Projects are normal workspace documents, so autosave, live collaboration, sharing and version history work exactly like the other editors.</p>
+    </div>
+    <div class="actions">
+      <a class="btn" href="/create?kind=music"><i data-lucide="plus"></i>New music project</a>
+      <a class="btn btn-ghost" href="#mcp"><i data-lucide="bot"></i>MCP tools</a>
+    </div>
+  </div>
+
+  <div class="doc doc-read">
+    <h2>Quick start</h2>
+    <p>Create a music project and choose <strong>Neon Rain</strong> to load a complete original song, or start blank. Press <kbd>Space</kbd> to play, drag clips in the playlist, and double-click a clip to edit its pattern in the piano roll. Changes autosave; use <kbd>Ctrl+S</kbd> to force a save.</p>
+    <ul>
+      <li><strong>Arrangement</strong> — clips on instrument and audio tracks. Drag to move, drag the right edge to loop or shorten, double-click empty space to create a clip, right-click for duplicate/split/delete.</li>
+      <li><strong>Piano roll</strong> — draw, move, resize and erase notes. Snap, key/scale highlighting, velocity lane, quantize, chord insert and melody generation live in the toolbar.</li>
+      <li><strong>Channels</strong> — the channel rack: per-track preset, volume, pan, mute and solo with links into the piano roll and step sequencer.</li>
+      <li><strong>Step sequencer</strong> — 16th-note drum grid for drum-machine tracks with GM drum mapping, per-step velocity (shift-click) and a style generator.</li>
+      <li><strong>Mixer</strong> — channel faders, pan, two send returns (reverb, delay), effect chains, master limiter and live meters.</li>
+    </ul>
+
+    <h2>Instruments and presets</h2>
+    <p>Ten instrument families are rendered by the shared engine: piano, electric piano, guitar, bass, drum machine, analog synth, FM synth, sampler, strings and pads. The browser ships <strong>58 editable presets</strong> across those families. Preset parameters include envelopes, filters, unison/detune, FM ratio/index, vibrato, pluck character and drum tuning; they are real synthesis controls, not labels.</p>
+    <p>The starter sample library is generated from source in <code>src/music/library.js</code> on first use and licensed <strong>CC0-1.0</strong> (original Cascade samples). It contains drum one-shots, 90–120 BPM loops and sound effects. Uploaded samples are stored in Cascade Files and referenced by the project, so collaborators hear the same audio.</p>
+
+    <h2>Recording and MIDI</h2>
+    <p>Record from a microphone with the record button; the take is uploaded, added to the project and placed at the beat where recording started. Web MIDI inputs are connected automatically: notes audition through the selected instrument. Import a Standard MIDI File from <strong>File → Import MIDI</strong>; tempo, track names, programs and notes become instruments, tracks, patterns and clips. <strong>Export MIDI</strong> writes the arrangement back as a Standard MIDI File.</p>
+
+    <h2>Audio clips</h2>
+    <p>Audio clips support trimming (start offset and length), splitting at the playhead, stretching and pitch shifting. Stretch and pitch use overlap-add resampling in <code>public/music/dsp.mjs</code>, and the transformed buffer is cached per clip, so preview and export use the same audio.</p>
+
+    <h2>Effects</h2>
+    <p>Every channel has a reorderable, bypassable effect chain with these processors: parametric EQ, compressor, limiter, reverb, delay, distortion, chorus, phaser, flanger, low-pass, high-pass, stereo widener and noise gate. Compressor, limiter and gate use static transfer curves; reverb is a feedback delay network and dynamics are built from waveshapers, which keeps the node graph reproducible by the server renderer. All parameters with an <strong>A</strong> button can be automated.</p>
+    <p>Automation lanes control track volume, pan, tone cutoff, master volume and effect parameters. Add a lane from the inspector or an effect parameter, then edit points in the inspector; playback and export apply the same linear or hold curves.</p>
+
+    <h2>Export</h2>
+    <p>The browser renders the whole arrangement with the same graph used for playback in an <code>OfflineAudioContext</code>, then uploads the WAV for transcoding and storage in Cascade Files. Formats: <strong>WAV</strong> (16/24-bit PCM or 32-bit float), <strong>MP3</strong>, <strong>FLAC</strong>, <strong>AAC (M4A)</strong> and <strong>OGG Vorbis</strong>, at 44.1, 48, 88.2 or 96 kHz and configurable bitrates. Stems export each track to a ZIP of WAVs. Rendering can be limited to the loop range.</p>
+    <p>The server also renders projects for MCP and the plain <code>/download/:id</code> link using a pure-JS Web Audio implementation; this is the same project model and engine, with the static-curve dynamics and delay-network reverb noted above. Rendered audio is saved as a normal file, ready for <strong>Cascade Motion</strong> (audio track) or <strong>Game Studio</strong> (audio asset plus a Play Music script).</p>
+
+    <h2>Collaboration</h2>
+    <p>Projects use the workspace Yjs transport: patterns, notes, clips and mixer settings merge per item while preserving simultaneous edits. Presence, comments and version history come from the shared editor bar. <strong>Transport sync</strong> (the people icon) broadcasts play, pause and seek over a transient collaboration message; synchronized samples come from the project's files.</p>
+
+    <h2>Keyboard shortcuts</h2>
+    <div class="grid gap-2 text-[13px] text-[var(--muted)]">
+      <div><kbd>Space</kbd> play/pause · <kbd>R</kbd> record · <kbd>L</kbd> loop · <kbd>K</kbd> metronome · <kbd>Home</kbd> rewind</div>
+      <div><kbd>Ctrl+Z</kbd> undo · <kbd>Ctrl+Shift+Z</kbd> redo · <kbd>Ctrl+D</kbd> duplicate · <kbd>Del</kbd> delete · <kbd>Q</kbd> quantize</div>
+      <div><kbd>Ctrl+S</kbd> save · <kbd>Ctrl+E</kbd> export · <kbd>+</kbd>/<kbd>−</kbd> zoom · <kbd>1–5</kbd> switch panels</div>
+      <div>Piano roll: <kbd>D</kbd> draw · <kbd>S</kbd> select · <kbd>E</kbd> erase · arrows move selection (Shift = octave)</div>
+    </div>
+
+    <h2 id="mcp">MCP tools</h2>
+    <p>Agents use the same project JSON as the editor. Every successful edit creates a version, and <code>music_undo</code> restores the previous one. Mutations accept <code>expectedVersion</code> for optimistic concurrency and <code>dryRun</code> for validation.</p>
+    <div class="table-wrap"><table class="table"><thead><tr><th>Tool</th><th>Purpose</th></tr></thead><tbody>
+      <tr><td><code>music_list_projects</code></td><td>List owned music projects.</td></tr>
+      <tr><td><code>music_get_project</code></td><td>Read tempo, tracks, instruments, patterns, notes, clips, mixer, effects, automation and assets.</td></tr>
+      <tr><td><code>music_create_project</code></td><td>Create blank or template projects, optionally with a BPM.</td></tr>
+      <tr><td><code>music_apply_edits</code></td><td>Transactional ops for tracks, instruments, patterns, notes, clips, mixer, effects, automation, samples and loops.</td></tr>
+      <tr><td><code>music_generate</code></td><td>Generate drums, chord progressions, basslines, arpeggios or melodies in a key and scale.</td></tr>
+      <tr><td><code>music_render</code></td><td>Queue a real offline render (WAV/MP3/FLAC/AAC/OGG, stems, loop range) saved to Files.</td></tr>
+      <tr><td><code>music_job_status</code></td><td>Poll progress and the download URL.</td></tr>
+      <tr><td><code>music_import_midi</code> / <code>music_export_midi</code></td><td>Import or export Standard MIDI Files.</td></tr>
+      <tr><td><code>music_history</code> / <code>music_undo</code></td><td>Inspect versions and restore the previous one.</td></tr>
+      <tr><td><code>music_to_motion</code> / <code>music_to_game</code></td><td>Render and create a Motion or Game Studio project.</td></tr>
+    </tbody></table></div>
+    <p>Example edit batch: add a bass track, write a four-note phrase and lower its fader.</p>
+    <pre class="snippet"><code>{ "id": "PROJECT_ID", "expectedVersion": 4, "ops": [
+  { "op": "add_track", "name": "Agent Bass", "presetId": "bass-acid", "patternLength": 8 },
+  { "op": "add_notes", "patternId": "PATTERN_ID", "notes": [
+      { "pitch": 40, "start": 0, "duration": 0.5, "velocity": 0.9 },
+      { "pitch": 43, "start": 1, "duration": 0.5, "velocity": 0.8 } ] },
+  { "op": "set_mixer", "trackId": "TRACK_ID", "gain": 0.55 }
+] }</code></pre>
+
+    <h2>Notes and limits</h2>
+    <ul>
+      <li>Server renders are capped at 15 minutes; browser exports use the browser's memory and are intended for normal song lengths.</li>
+      <li>Stems export as WAV files in a ZIP, including each track's channel effects and send returns.</li>
+      <li>The server renderer uses <code>web-audio-engine</code>; its filter curves can differ slightly from the browser's native filters. Browser export uses the native engine and matches playback exactly.</li>
+      <li>No project is written to localStorage except the normal unsaved-draft recovery bar.</li>
+    </ul>
+  </div>
+</main>
+<%- include('partials/foot') %>

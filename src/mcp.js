@@ -14,6 +14,15 @@ import { newProject, normalizeProject, applyEdits, timelineDuration, TICKS } fro
 import { loadMotionProject, ingestFile, assetJson } from './motion/assets.js';
 import { enqueueJob, renderStill } from './motion/render.js';
 import { capabilities } from './motion/ffmpeg.js';
+import { createStoredFile } from './motion/assets.js';
+import {
+  normalizeProject as normalizeMusicProject, projectEndBeat as musicEndBeat,
+} from '../public/music/schema.mjs';
+import { exportMidi as exportMusicMidi, importMidiIntoProject, parseMidi } from '../public/music/midi.mjs';
+import { applyMusicEdits, generateIntoProject } from './music/edit.js';
+import {
+  enqueueMusicExport, renderMusicProject, musicToMotion, musicToGame, MUSIC_FORMATS, jobJson,
+} from './music/render.js';
 import { recordEvent } from './analytics.js';
 
 const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
@@ -47,6 +56,10 @@ const READ_TOOLS = new Set([
   'motion_job_status',
   'motion_history',
   'motion_capture_frame',
+  'music_list_projects',
+  'music_get_project',
+  'music_job_status',
+  'music_history',
 ]);
 
 class ToolError extends Error {}
@@ -178,6 +191,33 @@ async function saveFlowProject(file, content, expectedVersion, ctx) {
   if (!affected) {
     const latest = await FileRecord.findByPk(file.id, { attributes: ['version'] });
     throw new ToolError(latest ? `version conflict: current version is ${latest.version}` : 'document not found');
+  }
+  await snapshot(file, ctx.user.id);
+  await file.reload();
+  recordEvent(ctx.req, 'edit', { fileId: file.id });
+  return file;
+}
+
+
+async function loadMusicProject(id, user) {
+  const file = await loadDoc(id, user);
+  if (file.kind !== 'music') throw new ToolError('document is not a music project');
+  file.accessRole = 'owner';
+  return file;
+}
+
+async function saveMusicProject(file, content, expectedVersion, ctx) {
+  const normalized = normalizeMusicProject(content);
+  const serialized = serializedSize(normalized);
+  const incoming = Number(expectedVersion) || 0;
+  if (incoming && incoming !== file.version) throw new ToolError(`version conflict: current version is ${file.version}`);
+  const [affected] = await FileRecord.update(
+    { content: serialized, size: Buffer.byteLength(serialized), version: sequelize.literal('version + 1'), updatedAt: new Date() },
+    { where: { id: file.id, version: file.version } },
+  );
+  if (!affected) {
+    const latest = await FileRecord.findByPk(file.id, { attributes: ['version'] });
+    throw new ToolError(latest ? `version conflict: current version is ${latest.version}` : 'project not found');
   }
   await snapshot(file, ctx.user.id);
   await file.reload();
@@ -659,6 +699,164 @@ const tools = [
     inputSchema: {
       type: 'object', additionalProperties: false,
       properties: { id: { type: 'string', minLength: 1 }, time: { type: 'integer', minimum: 0 }, width: { type: 'integer', minimum: 64, maximum: 1920 } },
+      required: ['id'],
+    },
+  },
+  {
+    name: 'music_list_projects',
+    description: 'List Cascade Music Studio projects owned by the caller. Metadata only.',
+    inputSchema: {
+      type: 'object', additionalProperties: false,
+      properties: { limit: { type: 'integer', minimum: 1, maximum: MAX_LIMIT } },
+    },
+  },
+  {
+    name: 'music_get_project',
+    description: 'Read an owned Music Studio project: tempo, tracks, instruments, patterns, notes, clips, mixer channels, effects, automation and assets. Use this before editing.',
+    inputSchema: {
+      type: 'object', additionalProperties: false,
+      properties: { id: { type: 'string', minLength: 1 } },
+      required: ['id'],
+    },
+  },
+  {
+    name: 'music_create_project',
+    description: 'Create a Music Studio project. Use templateId "music-neon-rain" for a complete song or "music-blank" for a blank project.',
+    inputSchema: {
+      type: 'object', additionalProperties: false,
+      properties: {
+        name: { type: 'string', minLength: 1, maxLength: 120 },
+        bpm: { type: 'number', minimum: 20, maximum: 999 },
+        templateId: { type: 'string' },
+        isPublic: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    name: 'music_apply_edits',
+    description: 'Transactionally apply structured edits to an owned music project, using the same JSON model as the editor. Operations: set_project, add_track, update_track, remove_track, set_instrument, add_pattern, update_pattern, remove_pattern, add_note, add_notes, set_notes, update_note, remove_note, clear_notes, add_clip, update_clip, remove_clip, add_effect, set_effect, remove_effect, set_mixer, add_automation, set_automation, remove_automation, add_asset, set_loop. Use dryRun to validate, and expectedVersion to avoid overwriting a concurrent edit. Every successful call creates a version that music_undo can restore.',
+    inputSchema: {
+      type: 'object', additionalProperties: false,
+      properties: {
+        id: { type: 'string', minLength: 1 },
+        ops: { type: 'array', minItems: 1, maxItems: 200, items: { type: 'object' } },
+        expectedVersion: { type: 'integer', minimum: 1 },
+        dryRun: { type: 'boolean' },
+      },
+      required: ['id', 'ops'],
+    },
+  },
+  {
+    name: 'music_generate',
+    description: 'Generate musical material with the shared theory engine: drums, chords, bassline, arpeggio or melody. Generators reuse a matching track when possible and add a new pattern (and clip) unless patternId is given. dryRun previews without saving.',
+    inputSchema: {
+      type: 'object', additionalProperties: false,
+      properties: {
+        id: { type: 'string', minLength: 1 },
+        type: { type: 'string', enum: ['drums', 'chords', 'bass', 'arp', 'melody'] },
+        trackId: { type: 'string' },
+        patternId: { type: 'string' },
+        key: { type: 'string', maxLength: 3 },
+        scale: { type: 'string', maxLength: 24 },
+        style: { type: 'string', maxLength: 40 },
+        bars: { type: 'integer', minimum: 1, maximum: 32 },
+        octave: { type: 'integer', minimum: 1, maximum: 7 },
+        seed: { type: 'integer', minimum: 1, maximum: 999999 },
+        bassStyle: { type: 'string', enum: ['root', 'eighths', 'walking'] },
+        arpPattern: { type: 'string', enum: ['up', 'down', 'updown'] },
+        rate: { type: 'number', minimum: 0.125, maximum: 2 },
+        start: { type: 'number', minimum: 0 },
+        newTrack: { type: 'boolean' },
+        clip: { type: 'boolean' },
+        presetId: { type: 'string' },
+        expectedVersion: { type: 'integer', minimum: 1 },
+        dryRun: { type: 'boolean' },
+      },
+      required: ['id', 'type'],
+    },
+  },
+  {
+    name: 'music_render',
+    description: 'Render the full arrangement offline on the server and save it to Cascade Files. Supports WAV, MP3, FLAC, AAC and OGG, optional per-track stems (ZIP), and loop-range rendering. Returns a job id for music_job_status.',
+    inputSchema: {
+      type: 'object', additionalProperties: false,
+      properties: {
+        id: { type: 'string', minLength: 1 },
+        format: { type: 'string', enum: ['wav', 'mp3', 'flac', 'aac', 'ogg'] },
+        sampleRate: { type: 'integer', enum: [44100, 48000, 88200, 96000] },
+        bitDepth: { type: 'integer', enum: [16, 24, 32] },
+        bitrate: { type: 'integer', enum: [128, 192, 256, 320] },
+        stems: { type: 'boolean' },
+        loopOnly: { type: 'boolean' },
+      },
+      required: ['id'],
+    },
+  },
+  {
+    name: 'music_job_status',
+    description: 'Check a Music Studio render job: progress, stage, error and download URL.',
+    inputSchema: {
+      type: 'object', additionalProperties: false,
+      properties: { id: { type: 'string', minLength: 1 } },
+      required: ['id'],
+    },
+  },
+  {
+    name: 'music_import_midi',
+    description: 'Import a Standard MIDI File (base64, up to 8 MB) into a music project, creating instruments, tracks, patterns and clips. Runs the same importer as the editor.',
+    inputSchema: {
+      type: 'object', additionalProperties: false,
+      properties: {
+        id: { type: 'string', minLength: 1 },
+        midiBase64: { type: 'string', minLength: 4 },
+        expectedVersion: { type: 'integer', minimum: 1 },
+        dryRun: { type: 'boolean' },
+      },
+      required: ['id', 'midiBase64'],
+    },
+  },
+  {
+    name: 'music_export_midi',
+    description: 'Export the arrangement as a Standard MIDI File and save it to Cascade Files. Audio clips are skipped because MIDI cannot represent audio.',
+    inputSchema: {
+      type: 'object', additionalProperties: false,
+      properties: { id: { type: 'string', minLength: 1 } },
+      required: ['id'],
+    },
+  },
+  {
+    name: 'music_history',
+    description: 'List saved versions of an owned music project so an agent can inspect or undo changes.',
+    inputSchema: {
+      type: 'object', additionalProperties: false,
+      properties: { id: { type: 'string', minLength: 1 }, limit: { type: 'integer', minimum: 1, maximum: MAX_LIMIT } },
+      required: ['id'],
+    },
+  },
+  {
+    name: 'music_undo',
+    description: 'Restore the previous saved version of a music project as a new version. Reversible through music_history.',
+    inputSchema: {
+      type: 'object', additionalProperties: false,
+      properties: { id: { type: 'string', minLength: 1 }, expectedVersion: { type: 'integer', minimum: 1 } },
+      required: ['id'],
+    },
+  },
+  {
+    name: 'music_to_motion',
+    description: 'Render the song and create a Motion video project with the audio on its music track. Returns the new project id and URL.',
+    inputSchema: {
+      type: 'object', additionalProperties: false,
+      properties: { id: { type: 'string', minLength: 1 } },
+      required: ['id'],
+    },
+  },
+  {
+    name: 'music_to_game',
+    description: 'Render the song and create a Game Studio project that plays it as music on start. Returns the new project id and URL.',
+    inputSchema: {
+      type: 'object', additionalProperties: false,
+      properties: { id: { type: 'string', minLength: 1 } },
       required: ['id'],
     },
   },
@@ -1596,6 +1794,237 @@ async function callTool(name, args, ctx) {
       } catch (err) { return errorResult(err.message); }
     }
 
+    if (name === 'music_list_projects') {
+      const files = await FileRecord.findAll({
+        where: { kind: 'music', ownerId: ctx.user.id },
+        order: [['updatedAt', 'DESC']],
+        limit: clampLimit(input.limit),
+        attributes: ['id', 'filename', 'version', 'updatedAt', 'createdAt', 'isPublic'],
+      });
+      return textResult({
+        projects: files.map((file) => ({
+          id: file.id,
+          name: file.filename,
+          version: Number(file.version) || 0,
+          isPublic: !!file.isPublic,
+          updatedAt: file.updatedAt,
+          url: `/edit/${file.id}`,
+        })),
+      });
+    }
+
+    if (name === 'music_get_project') {
+      const file = await loadMusicProject(String(input.id), ctx.user);
+      const project = normalizeMusicProject(parseContent(file));
+      const clips = project.clips.length;
+      return textResult({
+        id: file.id,
+        name: file.filename,
+        version: Number(file.version) || 0,
+        role: file.accessRole || 'owner',
+        project,
+        summary: {
+          bpm: project.bpm,
+          timeSignature: project.timeSignature,
+          tracks: project.tracks.length,
+          instruments: project.instruments.length,
+          patterns: project.patterns.length,
+          notes: project.patterns.reduce((sum, pattern) => sum + pattern.notes.length, 0),
+          clips,
+          effects: project.tracks.reduce((sum, track) => sum + (project.mixer.channels[track.id]?.effects.length || 0), 0),
+          automation: project.automation.length,
+          lengthBeats: musicEndBeat(project),
+          lengthSeconds: Math.round((musicEndBeat(project) * 60 / project.bpm) * 1000) / 1000,
+        },
+        assets: project.assets.map(({ fileId, libraryId, name, duration, license }) => ({ fileId, libraryId, name, duration, license })),
+      });
+    }
+
+    if (name === 'music_create_project') {
+      const templateId = input.templateId ? String(input.templateId) : null;
+      let content = templateId ? contentFor('music', templateId) : buildContent(null, 'music');
+      if (!content) content = buildContent(null, 'music');
+      const name = String(input.name || 'Untitled song').trim().slice(0, 120) || 'Untitled song';
+      content.name = name;
+      if (input.bpm !== undefined) content.bpm = Math.max(20, Math.min(999, Number(input.bpm) || 120));
+      const normalized = normalizeMusicProject(content);
+      const serialized = serializedSize(normalized);
+      const file = await FileRecord.create({
+        id: nanoid(12),
+        slug: nanoid(10),
+        filename: name,
+        mime: 'application/x-cascade-music',
+        size: Buffer.byteLength(serialized),
+        ownerId: ctx.user.id,
+        ownerName: ctx.user.username,
+        isPublic: input.isPublic === true,
+        replicas: [],
+        content: serialized,
+        kind: 'music',
+        template: templateId ? String(templateId) : null,
+        version: 1,
+      });
+      await snapshot(file, ctx.user.id);
+      recordEvent(ctx.req, 'create', { fileId: file.id });
+      return textResult({ document: docMeta(file), bpm: normalized.bpm, tracks: normalized.tracks.map((track) => ({ id: track.id, name: track.name })) });
+    }
+
+    if (name === 'music_apply_edits') {
+      const file = await loadMusicProject(String(input.id), ctx.user);
+      if (input.expectedVersion && Number(input.expectedVersion) !== Number(file.version)) {
+        return errorResult(`version conflict: current version is ${file.version}`);
+      }
+      const base = normalizeMusicProject(parseContent(file));
+      let result;
+      try {
+        result = applyMusicEdits(base, input.ops);
+      } catch (err) {
+        return errorResult(`invalid edit: ${err.message}`);
+      }
+      if (input.dryRun) return textResult({ dryRun: true, summary: result.summary, project: result.project });
+      const saved = await saveMusicProject(file, result.project, input.expectedVersion, ctx);
+      return textResult({ saved: true, version: saved.version, summary: result.summary });
+    }
+
+    if (name === 'music_generate') {
+      const file = await loadMusicProject(String(input.id), ctx.user);
+      if (input.expectedVersion && Number(input.expectedVersion) !== Number(file.version)) {
+        return errorResult(`version conflict: current version is ${file.version}`);
+      }
+      const base = normalizeMusicProject(parseContent(file));
+      let result;
+      try {
+        result = generateIntoProject(base, input);
+      } catch (err) {
+        return errorResult(`invalid generator: ${err.message}`);
+      }
+      if (input.dryRun) return textResult({ dryRun: true, summary: result.summary, project: result.project });
+      const saved = await saveMusicProject(file, result.project, input.expectedVersion, ctx);
+      return textResult({ saved: true, version: saved.version, summary: result.summary });
+    }
+
+    if (name === 'music_render') {
+      const file = await loadMusicProject(String(input.id), ctx.user);
+      if (file.accessRole !== 'owner' && ctx.user.role !== 'admin') return errorResult('only the project owner can render');
+      const project = normalizeMusicProject(parseContent(file));
+      if (!project.clips.length) return errorResult('the arrangement has no clips; add clips before rendering');
+      const options = {
+        format: input.format || 'wav',
+        sampleRate: input.sampleRate || 48000,
+        bitDepth: input.bitDepth || 16,
+        bitrate: input.bitrate || 256,
+        stems: !!input.stems,
+        loopOnly: !!input.loopOnly,
+        filename: file.filename,
+      };
+      const job = await enqueueMusicExport({
+        projectId: file.id,
+        ownerId: ctx.user.id,
+        params: { options, projectName: file.filename },
+      });
+      recordEvent(ctx.req, 'edit', { fileId: file.id });
+      return textResult({ jobId: job.id, status: job.status, statusTool: 'music_job_status', format: options.format });
+    }
+
+    if (name === 'music_job_status') {
+      const job = await MotionJob.findOne({ where: { id: String(input.id), type: 'music-export', ownerId: ctx.user.id } });
+      if (!job) return errorResult('job not found');
+      return textResult({ job: jobJson(job) });
+    }
+
+    if (name === 'music_history') {
+      const file = await loadMusicProject(String(input.id), ctx.user);
+      const versions = await DocVersion.findAll({
+        where: { fileId: file.id },
+        order: [['version', 'DESC']],
+        limit: clampLimit(input.limit),
+        attributes: ['version', 'createdAt', 'createdBy'],
+      });
+      return textResult({ currentVersion: file.version, versions });
+    }
+
+    if (name === 'music_undo') {
+      const file = await loadMusicProject(String(input.id), ctx.user);
+      if (input.expectedVersion && Number(input.expectedVersion) !== Number(file.version)) {
+        return errorResult(`version conflict: current version is ${file.version}`);
+      }
+      const previous = await DocVersion.findOne({
+        where: { fileId: file.id, version: { [Op.lt]: file.version } },
+        order: [['version', 'DESC']],
+      });
+      if (!previous) return errorResult('no earlier version');
+      let content;
+      try {
+        content = normalizeMusicProject(JSON.parse(previous.content || '{}'));
+      } catch {
+        return errorResult('the previous version is not valid project JSON');
+      }
+      const saved = await saveMusicProject(file, content, null, ctx);
+      return textResult({ restoredFrom: previous.version, version: saved.version });
+    }
+
+    if (name === 'music_import_midi') {
+      const file = await loadMusicProject(String(input.id), ctx.user);
+      if (input.expectedVersion && Number(input.expectedVersion) !== Number(file.version)) {
+        return errorResult(`version conflict: current version is ${file.version}`);
+      }
+      const raw = String(input.midiBase64 || '').replace(/^data:audio\/midi;base64,/, '');
+      const bytes = Buffer.from(raw, 'base64');
+      if (!bytes.length || bytes.length > 8 * 1024 * 1024) return errorResult('MIDI data must be between 1 byte and 8 MB');
+      const base = normalizeMusicProject(parseContent(file));
+      let summary;
+      try {
+        parseMidi(bytes);
+        summary = importMidiIntoProject(base, bytes);
+      } catch (err) {
+        return errorResult(`invalid MIDI file: ${err.message}`);
+      }
+      const next = normalizeMusicProject(base);
+      if (input.dryRun) return textResult({ dryRun: true, bpm: next.bpm, tracks: summary.tracks, project: next });
+      const saved = await saveMusicProject(file, next, input.expectedVersion, ctx);
+      return textResult({ saved: true, version: saved.version, bpm: next.bpm, tracks: summary.tracks });
+    }
+
+    if (name === 'music_export_midi') {
+      const file = await loadMusicProject(String(input.id), ctx.user);
+      const project = normalizeMusicProject(parseContent(file));
+      const bytes = exportMusicMidi(project);
+      const stored = await createStoredFile({
+        buffer: Buffer.from(bytes),
+        filename: `${String(project.name || file.filename).replace(/[^\w.-]+/g, '-')}.mid`,
+        mimeType: 'audio/midi',
+        ownerId: ctx.user.id,
+        ownerName: ctx.user.username,
+        kind: 'file',
+      });
+      return textResult({
+        fileId: stored.id,
+        filename: stored.filename,
+        size: stored.size,
+        downloadUrl: `/download/${stored.id}`,
+      });
+    }
+
+    if (name === 'music_to_motion' || name === 'music_to_game') {
+      const file = await loadMusicProject(String(input.id), ctx.user);
+      if (file.accessRole !== 'owner' && ctx.user.role !== 'admin') return errorResult('only the project owner can export');
+      const project = normalizeMusicProject(parseContent(file));
+      const rendered = await renderMusicProject(project, { sampleRate: 48000 });
+      const { encodeWav } = await import('../public/music/dsp.mjs');
+      const audioFile = await createStoredFile({
+        buffer: Buffer.from(encodeWav(rendered.channels, rendered.sampleRate, 16)),
+        filename: `${String(project.name || file.filename).replace(/[^\w.-]+/g, '-')}.wav`,
+        mimeType: 'audio/wav',
+        ownerId: ctx.user.id,
+        ownerName: ctx.user.username,
+        kind: 'file',
+      });
+      const result = name === 'music_to_motion'
+        ? await musicToMotion({ audioFile, project, owner: ctx.user, seconds: rendered.seconds })
+        : await musicToGame({ audioFile, project, owner: ctx.user, seconds: rendered.seconds });
+      return textResult({ id: result.file.id, url: `/edit/${result.file.id}`, audioFileId: audioFile.id });
+    }
+
     if (name === 'list_form_responses') {
       const file = await loadDoc(input.id, ctx.user);
       if (file.kind !== 'form') return errorResult('document is not a form');
@@ -1668,7 +2097,7 @@ async function handleMessage(message, ctx) {
           resources: { subscribe: false, listChanged: false },
         },
         serverInfo: { name: 'cascade-workspace', version: '1.1.0' },
-        instructions: 'Use your Cascade API key. Start with whoami, list_folders, list_templates, and list_documents. Read a document before update_document, pass its version, use restore_version for history, and pass confirm:true only when deletion is intended. For video, use motion_get_project before motion_apply_edits, then motion_render. Every tool is owner-scoped; read-only keys cannot mutate.',
+        instructions: 'Use your Cascade API key. Start with whoami, list_folders, list_templates, and list_documents. Read a document before update_document, pass its version, use restore_version for history, and pass confirm:true only when deletion is intended. For video, use motion_get_project before motion_apply_edits, then motion_render. For music, use music_get_project before music_apply_edits, music_generate for musical material, and music_render for a real audio file; music_undo restores the previous version. Every tool is owner-scoped; read-only keys cannot mutate.',
       });
     }
 

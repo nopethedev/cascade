@@ -330,6 +330,22 @@ export function startCollabServer(httpServer) {
             : null;
           ws.meta.selection = typeof message.selection === 'string' ? message.selection.slice(0, 120) : null;
           touchPresence(room);
+        } else if (message.type === 'custom') {
+          // Transient editor messages (for example Music Studio transport
+          // sync). They are relayed, never persisted, and only for document
+          // kinds that opt in.
+          if (room.kind !== 'music') return;
+          const payload = message.payload;
+          if (!payload || typeof payload !== 'object') return;
+          const text = JSON.stringify({
+            type: 'custom',
+            payload,
+            from: { username: ws.meta.username, userId: ws.meta.userId },
+          });
+          if (text.length > 4096) return;
+          for (const client of room.clients) {
+            if (client !== ws && client.readyState === WebSocket.OPEN) client.send(text);
+          }
         } else if (message.type === 'ping') {
           ws.send(JSON.stringify({ type: 'pong', at: Date.now(), version: room.version }));
         } else if (message.type === 'save' && roleAtLeast(ws.meta.role, 'editor')) {

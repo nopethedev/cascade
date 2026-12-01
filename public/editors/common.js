@@ -438,6 +438,9 @@
               renderCursors(state.participants);
               if (accessDialog?.open) window.__cascadeShareLive?.(state.participants);
             },
+            onCustom(payload, from) {
+              window.__cascadeCustomMessage?.(payload, from);
+            },
             onSaved(info) {
               if (info.version) state.version = Number(info.version);
               status(`Saved · live ${timeLabel()}`, 'badge-ok');
@@ -782,6 +785,7 @@
       // ---- comments -----------------------------------------------------
       let commentsPanel = null;
       async function loadComments(render = true) {
+        if (shareMode) return;
         try {
           const j = await request(`${api}/comments`);
           comments = j.comments || [];
@@ -919,8 +923,10 @@
       if (shareBtn) shareBtn.textContent = 'Share';
       if (!readOnly) {
         restoreDraft();
-        loadComments(false);
-        commentPoll = setInterval(() => loadComments(false), 25000);
+        if (!shareMode) {
+          loadComments(false);
+          commentPoll = setInterval(() => loadComments(false), 25000);
+        }
       }
 
       // Presence fallback for browsers that have not opened a live socket yet.

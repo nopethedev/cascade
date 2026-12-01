@@ -27,6 +27,8 @@ import { startCollabServer } from './collab.js';
 import { createSitesRouter, customDomainSiteMiddleware } from './sites.js';
 import { createStudioRouter } from './studio.js';
 import { createMotionRouter } from './motion/router.js';
+import { createMusicRouter } from './music/router.js';
+import { resetMusicJobs } from './music/render.js';
 import { createAiRouter } from './ai/router.js';
 import { createBrowserRouter, startBrowserServer } from './browser.js';
 import { normalizeAiSettings, resolveApiKey } from './ai/config.js';
@@ -1007,6 +1009,7 @@ export function createMainApp() {
   app.get('/docs', (req, res) => res.render('docs'));
   app.get('/docs/game', (req, res) => res.render('docs-game'));
   app.get('/docs/flow', (req, res) => res.render('docs-flow'));
+  app.get('/docs/music', (req, res) => res.render('docs-music'));
 
   // ---------- Admin ----------
   app.get('/admin', requireAdmin, wrap(async (req, res) => {
@@ -1393,6 +1396,9 @@ export function createMainApp() {
   // Cascade Motion: media ingest, render queue, stills and transcription.
   app.use('/api/motion', createMotionRouter());
 
+  // Cascade Music Studio: samples, offline renders, MIDI and cross-app export.
+  app.use('/api/music', createMusicRouter());
+
   // MCP: stateless Streamable HTTP JSON-RPC, same auth/owner checks as the app.
   app.use('/mcp', createMcpRouter());
 
@@ -1451,5 +1457,6 @@ export function startMain() {
   startCollabServer(server);
   startBrowserServer(server);
   startRenderQueue().catch((err) => console.warn('[cascade] motion render queue:', err.message));
+  resetMusicJobs().catch(() => {});
   return server;
 }

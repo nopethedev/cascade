@@ -2,7 +2,7 @@
 <%
   const previewUrl = (id) => '/template-preview/' + encodeURIComponent(id);
   const kindLabel = (id) => (kinds.find((k) => k.id === id) || {}).label || id;
-  const kindIcon = { doc: 'file-text', sheet: 'table-2', deck: 'presentation', pdf: 'file-type-2', board: 'pen-tool', form: 'clipboard-list', code: 'code-2', site: 'globe-2', game: 'gamepad-2', flow: 'workflow', roblox: 'box', photo: 'image', video: 'film' };
+  const kindIcon = { doc: 'file-text', sheet: 'table-2', deck: 'presentation', pdf: 'file-type-2', board: 'pen-tool', form: 'clipboard-list', code: 'code-2', site: 'globe-2', game: 'gamepad-2', flow: 'workflow', roblox: 'box', photo: 'image', video: 'film', music: 'music-2' };
   const kindLucide = (id) => kindIcon[id] || 'file';
 %>
 

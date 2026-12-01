@@ -4,6 +4,7 @@
 import { blankFlow, blankScript, flowId } from '../public/flow/schema.mjs';
 import { GAME_TEMPLATES } from './game/templates.js';
 import { newProject } from '../public/motion/schema.mjs';
+import { MUSIC_TEMPLATES, blankMusicProject } from './music/templates.js';
 
 export const KINDS = [
   { id: 'doc', label: 'Document', tag: 'Rich text', icon: 'DOC' },
@@ -19,6 +20,7 @@ export const KINDS = [
   { id: 'game', label: 'Game', tag: '2D + 3D game studio', icon: 'GAME' },
   { id: 'photo', label: 'Photo', tag: 'Layers & PSD', icon: 'IMG' },
   { id: 'video', label: 'Video', tag: 'Timeline & effects', icon: 'VID' },
+  { id: 'music', label: 'Music', tag: 'DAW & instruments', icon: 'MUS' },
 ];
 
 export const CATEGORIES = ['blank', 'development', 'business', 'education', 'personal', 'blog', 'ecommerce', 'community', 'game', 'custom'];
@@ -881,6 +883,8 @@ TEMPLATES.push(
   { id: 'video-blank', name: 'Blank motion project', kind: 'video', category: 'blank', description: 'An empty 1080p timeline with video, overlay, title, subtitle and audio tracks.', build: () => newProject() },
 );
 
+TEMPLATES.push(...MUSIC_TEMPLATES);
+
 TEMPLATES.push(
   { id: 'flow-blank', name: 'Blank Discord bot', kind: 'flow', category: 'blank', description: 'An empty visual bot with a ready graph and no commands.', build: () => blankFlow('My Discord Bot') },
   { id: 'flow-ping', name: 'Slash command starter', kind: 'flow', category: 'development', description: 'A working /ping command compiled to JavaScript.', build: flowPing },
@@ -913,6 +917,7 @@ export function buildContent(templateId, kind) {
   if (kind === 'game') return GAME_TEMPLATES.find((x) => x.id === 'game-blank-2d').build();
   if (kind === 'photo') return blankPhoto();
   if (kind === 'video') return newProject();
+  if (kind === 'music') return blankMusicProject();
   const blank = TEMPLATES.find((x) => x.kind === kind && x.category === 'blank');
   return blank ? blank.build() : null;
 }
